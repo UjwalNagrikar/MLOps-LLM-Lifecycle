@@ -1,0 +1,15 @@
+aws_region         = "us-west-2"
+name               = "mlops-dev"
+kubernetes_version = "1.34"
+cpu_instance_types = ["m7i.large"]
+gpu_node_groups    = {}
+
+# Example GPU group; enable only after checking quota, price, and availability.
+# gpu_node_groups = {
+#   gpu = {
+#     instance_types = ["g5.2xlarge"]
+#     min_size       = 0
+#     max_size       = 1
+#     desired_size   = 0
+#   }
+# }

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools==75.8.2", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enterprise-mlops-platform"
+version = "0.1.0"
+description = "Lifecycle tooling for Qwen2.5-1.5B-Instruct fine-tuning and serving"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "fastapi==0.115.12",
+  "httpx==0.28.1",
+  "opentelemetry-api==1.31.1",
+  "opentelemetry-sdk==1.31.1",
+  "opentelemetry-exporter-otlp-proto-http==1.31.1",
+  "prometheus-client==0.21.1",
+  "uvicorn[standard]==0.34.0",
+]
+
+[project.optional-dependencies]
+training = [
+  "accelerate==1.6.0",
+  "boto3==1.37.38",
+  "datasets==3.6.0",
+  "mlflow==2.22.0",
+  "numpy==2.2.4",
+  "peft==0.15.2",
+  "torch==2.6.0",
+  "transformers==4.51.3",
+]
+data = ["dvc[s3]==3.59.1"]
+dev = ["pytest==8.3.5", "ruff==0.11.4"]
+qlora = ["bitsandbytes==0.45.4"]
+orchestration = ["kfp==2.12.1", "kubernetes==32.0.1"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+

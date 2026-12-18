@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: canary-rollback
+  namespace: ml-serving
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: canary-rollback
+  namespace: ml-serving
+rules:
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    resourceNames: ["qwen-instruct"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: canary-rollback
+  namespace: ml-serving
+subjects:
+  - kind: ServiceAccount
+    name: canary-rollback
+    namespace: ml-serving
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: canary-rollback
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: qwen-canary-safety-check
+  namespace: ml-serving
+spec:
+  schedule: "*/1 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: canary-rollback
+          restartPolicy: Never
+          containers:
+            - name: checker
+              image: ghcr.io/example-org/enterprise-mlops-platform:0.1.0
+              command: ["python", "-m", "ml_platform.rollback"]
+              env:
+                - name: PROMETHEUS_URL
+                  value: http://prometheus-operated.monitoring.svc:9090
+                - name: K8S_NAMESPACE
+                  value: ml-serving
+                - name: INFERENCE_SERVICE_NAME
+                  value: qwen-instruct
+                - name: ROLLBACK_ERROR_RATIO
+                  value: "0.05"
+                - name: ROLLBACK_P95_SECONDS
+                  value: "2.0"
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi

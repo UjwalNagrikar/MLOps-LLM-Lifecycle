@@ -1,0 +1,35 @@
+apiVersion: serving.kserve.io/v1alpha1
+kind: ServingRuntime
+metadata:
+  name: vllm-runtime
+  namespace: ml-serving
+spec:
+  supportedModelFormats:
+    - name: vLLM
+      version: "1"
+      autoSelect: true
+  protocolVersions:
+    - v2
+    - OpenAI
+  containers:
+    - name: kserve-container
+      image: vllm/vllm-openai:v0.8.5
+      args:
+        - --model
+        - /mnt/models
+        - --served-model-name
+        - qwen-instruct
+        - --port
+        - "8080"
+      ports:
+        - containerPort: 8080
+          protocol: TCP
+      resources:
+        requests:
+          cpu: "4"
+          memory: 16Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 32Gi
+          nvidia.com/gpu: "1"

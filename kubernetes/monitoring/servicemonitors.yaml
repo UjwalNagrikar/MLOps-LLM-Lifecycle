@@ -1,0 +1,49 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: inference-telemetry-gateway
+  namespace: ml-serving
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: inference-telemetry-gateway
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: inference-slo-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: inference-service
+      rules:
+        - alert: InferenceHighErrorRate
+          expr: |
+            sum(rate(ml_inference_requests_total{status="error"}[5m]))
+            /
+            clamp_min(sum(rate(ml_inference_requests_total[5m])), 0.001) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+        - alert: InferenceHighP95Latency
+          expr: histogram_quantile(0.95, sum(rate(ml_inference_request_duration_seconds_bucket[5m])) by (le)) > 2
+          for: 10m
+          labels:
+            severity: warning
+        - alert: InferenceFeedbackQualityLow
+          expr: |
+            sum(increase(ml_quality_feedback_token_f1_total[1h]))
+            /
+            clamp_min(sum(increase(ml_quality_feedback_samples_total[1h])), 1) < 0.5
+            and sum(increase(ml_quality_feedback_samples_total[1h])) >= 20
+          for: 15m
+          labels:
+            severity: warning

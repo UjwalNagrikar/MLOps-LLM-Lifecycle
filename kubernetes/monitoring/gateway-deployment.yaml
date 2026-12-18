@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-telemetry-gateway
+  namespace: ml-serving
+  labels:
+    app: inference-telemetry-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inference-telemetry-gateway
+  template:
+    metadata:
+      labels:
+        app: inference-telemetry-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        - name: gateway
+          image: ghcr.io/example-org/enterprise-mlops-platform:0.1.0-gateway
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: VLLM_BASE_URL
+              value: http://qwen-instruct-predictor:8080
+            - name: MAX_REQUEST_BODY_BYTES
+              value: "1048576"
+            - name: GATEWAY_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: inference-gateway-auth
+                  key: api-token
+            - name: VLLM_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: inference-backend-auth
+                  key: api-token
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-telemetry-gateway
+  namespace: ml-serving
+  labels:
+    app: inference-telemetry-gateway
+spec:
+  selector:
+    app: inference-telemetry-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

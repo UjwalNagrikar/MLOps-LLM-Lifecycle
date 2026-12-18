@@ -1,0 +1,30 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: qwen-instruct
+  namespace: ml-serving
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+spec:
+  predictor:
+    serviceAccountName: qwen-model-reader
+    canaryTrafficPercent: 0
+    model:
+      modelFormat:
+        name: vLLM
+      runtime: vllm-runtime
+      storageUri: s3://REPLACE_WITH_APPROVED_MODEL_BUCKET/qwen/REPLACE_WITH_IMMUTABLE_VERSION/
+      resources:
+        requests:
+          cpu: "4"
+          memory: 16Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+      env:
+        - name: VLLM_MAX_MODEL_LEN
+          value: "4096"
+        - name: VLLM_GPU_MEMORY_UTILIZATION
+          value: "0.85"
