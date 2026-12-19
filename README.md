@@ -1,65 +1,174 @@
 # Enterprise MLOps & LLM Lifecycle Platform
 
-Reference implementation for fine-tuning Qwen2.5-1.5B-Instruct with LoRA, evaluating and registering model artifacts, then deploying approved artifacts with KServe and vLLM.
+A reference implementation for preparing instruction data, fine-tuning
+**Qwen2.5-1.5B-Instruct** with LoRA or QLoRA, evaluating and registering model
+artifacts, publishing approved artifacts, and serving them through KServe and vLLM.
 
-> This repository is an implementation scaffold, not a claim that a model has been trained or evaluated. Metrics are produced only by running the supplied commands on real data and model outputs. Cloud resources, GPU capacity, and model licenses must be reviewed before production use.
+> [!IMPORTANT]
+> This repository contains code and configuration templates. It does not prove a
+> model has been trained, a benchmark has passed, AWS infrastructure has been
+> deployed, or a production rollout has succeeded. Metrics, outputs, and expected
+> verification signals below are examples of what an operator should inspect—not
+> recorded results.
+
+## Table of contents
+
+- [Architecture](#architecture)
+- [Repository and support boundaries](#repository-and-support-boundaries)
+- [Prerequisites](#prerequisites)
+- [Repository setup](#repository-setup)
+- [Local infrastructure: MinIO and MLflow](#local-infrastructure-minio-and-mlflow)
+- [Dataset preparation and versioning](#dataset-preparation-and-versioning)
+- [Training](#training)
+- [Evaluation, registry, and promotion](#evaluation-registry-and-promotion)
+- [Kubeflow Pipelines and Airflow](#kubeflow-pipelines-and-airflow)
+- [Serving](#serving)
+- [Monitoring](#monitoring)
+- [AWS EKS deployment](#aws-eks-deployment)
+- [Benchmark methodology and result templates](#benchmark-methodology-and-result-templates)
+- [GPU resources and cost](#gpu-resources-and-cost)
+- [Failure injection and disaster recovery](#failure-injection-and-disaster-recovery)
+- [Security and limitations](#security-and-limitations)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
+- [Screenshots](#screenshots)
+- [Validation and implementation status](#validation-and-implementation-status)
+- [Cleanup](#cleanup)
+- [Related documentation](#related-documentation)
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-  HF[Hugging Face dataset] -->|prepare + validate| DVC[DVC versioned train/eval data]
-  DVC -->|S3 / MinIO| OBJ[(Object storage)]
-  DVC -->|pipeline| TRAIN[Transformers + PEFT LoRA/QLoRA]
-  TRAIN -->|params, metrics, model| MLFLOW[MLflow tracking + registry]
-  TRAIN --> EVAL[Held-out generation evaluation]
-  EVAL --> GATE{Quality gates pass?}
-  GATE -->|no| STOP[Do not promote]
-  GATE -->|yes| REG[MLflow production alias]
-  REG -->|approved artifact| S3[(S3 model bucket)]
-  S3 --> KS[KServe canary]
-  KS --> VLLM[vLLM OpenAI-compatible server]
-  VLLM --> GW[Telemetry gateway]
+flowchart TD
+  OP[Operator or CI] --> ORCH{Orchestrator}
+  ORCH --> LOCAL[Local lifecycle CLI]
+  ORCH --> AIR[Airflow DAG]
+  AIR --> KFP[Kubeflow Pipelines API]
+
+  HF[Hugging Face dataset] --> DATA[Normalize and validate]
+  LOCAL --> DATA
+  KFP --> DATA
+  DATA --> JSONL[Train / validation / test JSONL]
+  JSONL --> DVC[DVC]
+  DVC --> OBJ[(S3 or MinIO data bucket)]
+
+  JSONL --> TRAIN[Transformers + PEFT]
+  TRAIN --> ADAPTER[LoRA / QLoRA adapter]
+  ADAPTER --> MERGED[Merged model directory]
+  TRAIN --> MLFLOW[MLflow tracking and registry]
+  MERGED --> EVAL[Held-out greedy evaluation]
+  JSONL --> EVAL
+  EVAL --> GATE{Configured quality gate}
+  GATE -->|fail| STOP[No promotion]
+  GATE -->|pass| PROMOTE[Verify run, metrics, and test digest]
+  MLFLOW --> PROMOTE
+  PROMOTE --> RELEASE[(Versioned content-addressed model bucket)]
+
+  RELEASE --> KS[KServe InferenceService]
+  KS --> VLLM[vLLM OpenAI-compatible runtime]
+  API[Client] --> GW[FastAPI gateway]
+  GW --> VLLM
   GW --> PROM[Prometheus]
+  GW --> OTEL[Optional OTLP collector]
   PROM --> GRAF[Grafana]
-  AIR[Airflow schedule] --> KFP[Kubeflow Pipelines]
-  KFP --> DVC
-  KFP --> TRAIN
+  PROM --> ROLLBACK[Canary safety CronJob]
+  ROLLBACK -->|error or latency threshold breached| KS
   ARGO[Argo CD] --> KS
-  TF[Terraform] --> EKS[AWS EKS + S3]
+  TF[Terraform] --> AWS[AWS VPC / EKS / S3 / IRSA]
+  AWS --> KS
 ```
 
-### Repository map
+### Component responsibilities
 
-| Directory | Responsibility |
+| Component | Implementation |
 |---|---|
-| `data/` | Dataset download, normalization, validation, and DVC configuration |
-| `training/`, `evaluation/` | LoRA/QLoRA training, held-out evaluation, quality gates, promotion |
-| `mlflow/`, `pipelines/`, `kubeflow/`, `airflow/` | Experiment tracking and orchestration |
-| `serving/`, `kubernetes/` | OpenAI-compatible telemetry gateway, KServe/vLLM and deployment resources |
-| `terraform/` | Reusable S3 storage and EKS infrastructure modules |
-| `monitoring/` | Prometheus scraping and Grafana dashboards |
-| `ci-cd/`, `.github/workflows/` | CI validation and image build |
-| `tests/`, `documentation/` | Focused tests and operational guides |
+| Dataset handling | `src/ml_platform/data.py` normalizes supported chat/instruction records, validates JSONL, and deterministically splits data. |
+| Training | `src/ml_platform/training.py` masks non-assistant tokens, trains LoRA or optional 4-bit QLoRA, selects by validation loss, exports adapter and merged weights, and logs to MLflow. |
+| Evaluation | `src/ml_platform/evaluation.py` runs greedy generation and writes exact match, token F1, sample count, mean generation time, and test SHA-256. |
+| Quality gates | `src/ml_platform/quality.py` requires an observed positive sample count and at least one configured metric threshold. |
+| Promotion | `src/ml_platform/promote.py` checks model/run/evaluation identity and gate evidence before `src/ml_platform/artifacts.py` publishes to versioned S3 and assigns the MLflow `production` alias. |
+| Orchestration | `src/ml_platform/pipeline.py` sequences local steps. `kubeflow/pipeline.py`, `airflow/launch_kfp.py`, and `airflow/dags/qwen_lifecycle.py` provide KFP compilation/submission and an Airflow launcher. |
+| Inference | `src/ml_platform/gateway.py` proxies `/v1/*`, supports streaming, health/metrics/feedback routes, optional bearer auth, body limits, and telemetry. |
+| Serving | `kubernetes/serving/` contains the KServe InferenceService, vLLM runtime, namespace, and model-reader service account. |
+| Monitoring and rollback | `monitoring/` provides local Prometheus/Grafana configuration. `kubernetes/monitoring/` provides ServiceMonitors, DCGM exporter, gateway deployment/network policy, and a canary safety CronJob. |
+| AWS | `terraform/` creates a VPC, EKS, CPU node group, optional GPU group, versioned S3 buckets, and IRSA roles. It does not install KServe, KFP, Argo CD, or the Prometheus Operator. |
 
-## Run locally (Windows PowerShell)
+## Repository and support boundaries
 
-Run the following commands from the repository root. Requirements: Docker Desktop with Compose, Git, Python 3.11, and internet access to download the dataset and model. A CUDA GPU is strongly recommended for training; CPU mode is useful for tests and small smoke runs but Qwen2.5-1.5B may be slow or exceed available memory. For AWS/Kubernetes sections, install AWS CLI, Terraform, `kubectl`, and `kustomize` as well.
+The project requires Python `>=3.11,<3.12`. The Dockerfiles use Python 3.11.11.
+GitHub Actions is configured for Ubuntu and Python 3.11. The repository provides
+PowerShell examples for local Windows workflows, but does not state that Windows
+GPU/QLoRA execution has been validated. Linux is the container and CI path;
+macOS is not part of the CI matrix.
 
-### 1. Start MinIO and MLflow
+CUDA is **not pinned** in `pyproject.toml`, Dockerfiles, or a requirements file.
+Install a PyTorch 2.6.0 build compatible with the host's NVIDIA driver and CUDA
+runtime. Check the actual environment with the commands below; do not infer CUDA
+support from the Python package installation alone.
 
-Compose reads `.env` for container configuration. Python commands in a PowerShell session do **not** automatically read `.env`; set their environment variables in the shell as shown below.
+This repository does not contain Helm charts or selected Helm chart versions for
+KServe, Kubeflow, Argo CD, NVIDIA device plugins, or Prometheus Operator. Their
+installation is a separate, version-sensitive prerequisite. Follow the upstream
+installation documentation for the versions selected for your cluster.
+
+## Prerequisites
+
+### Local development
+
+| Requirement | Repository-specific guidance |
+|---|---|
+| Python | Python 3.11 only (`>=3.11,<3.12`). |
+| Git | Required to clone and to use DVC in a Git repository. |
+| Docker | Docker Engine/Desktop with Compose v2 (`docker compose`). Compose starts MinIO, MLflow, Prometheus, and Grafana; it does not start the gateway or vLLM. |
+| Storage/network | Local disk for model/data downloads and network access to Hugging Face when downloading the dataset/model. |
+| GPU (optional) | NVIDIA GPU + compatible driver/runtime for faster training and vLLM. QLoRA explicitly requires CUDA and `bitsandbytes`. |
+| CPU alternative | Data preparation, unit tests, gateway, and LoRA code can run on CPU. Model training/inference may be slow or memory constrained; no minimum CPU/RAM guarantee is published. QLoRA is not a CPU fallback. |
+
+### Cloud and Kubernetes
+
+| Requirement | Purpose |
+|---|---|
+| AWS CLI credentials | Terraform provisioning, EKS kubeconfig, S3 operations. |
+| Terraform `>=1.7.0` | Required by `terraform/versions.tf`. AWS provider is pinned to 5.91.0. |
+| `kubectl` | Apply resources, inspect cluster, port-forward, and review rollout state. |
+| Helm | Useful for installing external cluster prerequisites, but no Helm chart/repository/version is included here. |
+| EKS permissions | Create/manage VPC, EKS, EC2, IAM/IRSA, S3, and related resources represented by the Terraform plan. |
+| Three available AZs | Terraform selects three availability zones and declares three public/private subnets. |
+| GPU node and device plugin | KFP requests a GPU; KServe requests one `nvidia.com/gpu`. The repo includes a DCGM exporter manifest, not an NVIDIA device plugin installation. |
+| Cluster capacity | KFP task requests 4 CPU, 24 GiB RAM, and at least one GPU. KServe requests 4 CPU/16 GiB/one GPU and limits 8 CPU/32 GiB/one GPU. Gateway replicas request 100m CPU/256 MiB each. Allow additional EKS/system and selected add-on capacity. Concurrent train and serve workloads may require separate GPU capacity. |
+
+The Terraform default is one `m7i.large` CPU node and no GPU node group. Therefore
+the default Terraform configuration does **not** satisfy the KFP GPU requirement
+or KServe GPU request without a separately configured GPU group and device plugin.
+
+## Repository setup
+
+**Purpose:** obtain the source and install local Python dependencies.  
+**Prerequisites:** Git and Python 3.11.  
+**Expected signal:** the editable package and CLI dependencies install; no model
+or cloud resources are downloaded/created by this step.
+
+### Clone
+
+PowerShell:
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Edit .env and change local passwords if needed. Do not commit .env.
-docker compose up -d minio minio-init mlflow
-docker compose ps
+git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
+Set-Location MLOps-LLM-Lifecycle-Platform
 ```
 
-Wait until `minio` and `mlflow` are running and `minio-init` has exited successfully. Open MinIO at `http://localhost:9001` and MLflow at `http://localhost:5000`. MinIO credentials are in `.env`; use different values outside a disposable development machine.
+Linux/macOS:
 
-### 2. Create the Python environment
+```bash
+git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
+cd MLOps-LLM-Lifecycle-Platform
+```
+
+If you already have a checkout, run subsequent commands from its repository root.
+
+### Create environment and install dependencies
+
+PowerShell:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -68,26 +177,162 @@ python -m pip install --upgrade pip
 python -m pip install -e ".[dev,training,data]"
 ```
 
-The project requires Python `>=3.11,<3.12`. The project dependencies are pinned in `pyproject.toml`. If PowerShell blocks virtual-environment activation, invoke Python with `.\.venv\Scripts\python.exe`, DVC with `.\.venv\Scripts\dvc.exe`, and the test/lint tools with `.\.venv\Scripts\pytest.exe` and `.\.venv\Scripts\ruff.exe`.
+Linux/macOS:
 
-### 3. Configure local credentials and DVC
-
-The repository includes its DVC S3 remote configuration. Initialize Git if you downloaded a source archive rather than cloning a Git repository. The local endpoint setting is intentionally not committed.
-
-```powershell
-if (-not (Test-Path .git)) { git init }
-dvc remote modify --local storage endpointurl http://localhost:9000
-
-$env:AWS_ACCESS_KEY_ID = "minioadmin"
-$env:AWS_SECRET_ACCESS_KEY = "minioadmin123"
-$env:AWS_DEFAULT_REGION = "us-east-1"
-$env:MLFLOW_TRACKING_URI = "http://localhost:5000"
-$env:MLFLOW_S3_ENDPOINT_URL = "http://localhost:9000"
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev,training,data]"
 ```
 
-If you changed MinIO credentials in `.env`, set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to those same values here. Keep the environment variables set in this PowerShell window through dataset upload and model promotion.
+Optional extras are `qlora` and `orchestration`. Install QLoRA only in a compatible
+CUDA environment:
 
-### 4. Download, validate, and version the dataset
+```powershell
+python -m pip install -e ".[dev,training,data,qlora]"
+```
+
+```bash
+python -m pip install -e ".[dev,training,data,qlora]"
+```
+
+For Kubeflow compilation/submission, install the orchestration extra:
+
+```powershell
+python -m pip install -e ".[orchestration]"
+```
+
+```bash
+python -m pip install -e ".[orchestration]"
+```
+
+### Validate the local Python setup
+
+```powershell
+python --version
+python -c "import torch; print('torch', torch.__version__, 'cuda_available', torch.cuda.is_available(), 'compiled_cuda', torch.version.cuda)"
+pytest
+ruff check .
+```
+
+Linux/macOS use the same commands after activating the virtual environment.
+`torch.cuda.is_available()` should be `True` only for an available compatible CUDA
+runtime; CPU-only installation is valid for CPU workflows. A passing test run is
+local unit evidence only, not a training or deployment result.
+
+**Common issue:** PowerShell may block activation. Use
+`.\.venv\Scripts\python.exe -m pip ...` and
+`.\.venv\Scripts\pytest.exe` without activation.
+
+## Local infrastructure: MinIO and MLflow
+
+**Purpose:** provide local S3-compatible buckets and experiment tracking.  
+**Prerequisites:** Docker Compose v2 and repository root.  
+**Expected signal:** MinIO becomes healthy, `minio-init` exits successfully, and
+MLflow is reachable at port 5000.
+
+### Configure and start Compose
+
+The tracked `.env.example` contains local development defaults. Copy it once and
+change local passwords before exposing services beyond your machine. Never commit
+`.env` or use development credentials in AWS/production.
+
+PowerShell:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Edit .env locally and do not commit it.
+docker compose up -d minio minio-init mlflow
+docker compose ps
+```
+
+Linux/macOS:
+
+```bash
+test -f .env || cp .env.example .env
+# Edit .env locally and do not commit it.
+docker compose up -d minio minio-init mlflow
+docker compose ps
+```
+
+Compose initializes buckets `mlflow`, `mlops-data`, and `mlops-models`; versioning
+is enabled on `mlops-data` and `mlops-models`. MLflow uses SQLite in a named volume
+and MinIO for artifacts.
+
+**Verify:** MinIO health check is healthy; `minio-init` has completed with exit
+code 0; MLflow responds at `http://localhost:5000`; MinIO console is at
+`http://localhost:9001`. Use the username/password you set in `.env`.
+
+PowerShell:
+
+```powershell
+curl.exe -fsS http://localhost:9000/minio/health/live
+curl.exe -I http://localhost:5000
+docker compose ps
+```
+
+Linux/macOS:
+
+```bash
+curl -fsS http://localhost:9000/minio/health/live
+curl -I http://localhost:5000
+docker compose ps
+```
+
+**Common issues:** inspect `docker compose logs minio minio-init mlflow`; confirm
+ports 9000, 9001, and 5000 are available. If MinIO credentials changed, use the
+same values in the Python process environment.
+
+### Load `.env` values into the current shell
+
+Compose reads `.env` for interpolation, but Python does not automatically load it.
+The following commands load the local file into the active shell without printing
+its values.
+
+PowerShell:
+
+```powershell
+Get-Content .env | ForEach-Object {
+  if ($_ -match '^\s*([^#=]+)=(.*)$') {
+    [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+  }
+}
+```
+
+Linux/macOS Bash:
+
+```bash
+set -a
+. ./.env
+set +a
+```
+
+Only source a `.env` file you trust. This environment lasts only for the current
+shell and its child processes.
+
+### Configure local DVC endpoint
+
+The committed `.dvc/config` points at `s3://mlops-data/dvc`. Configure the local
+MinIO endpoint in DVC's local config so the endpoint is not committed.
+
+PowerShell and Linux/macOS:
+
+```text
+dvc remote modify --local storage endpointurl http://localhost:9000
+dvc remote list
+```
+
+**Expected signal:** `storage` resolves to the configured S3 URI. The endpoint
+and AWS-compatible credentials must match the MinIO Compose settings loaded above.
+
+## Dataset preparation and versioning
+
+**Purpose:** download a dataset, normalize records, create deterministic JSONL
+splits, and optionally store them with DVC.  
+**Prerequisites:** installed `.[data]` extra, Hugging Face network access, local
+MinIO running, and environment variables loaded if pushing to MinIO.  
+**Expected signal:** non-empty train/validation/test files and `dataset-info.json`.
 
 ```powershell
 python -m ml_platform.data `
@@ -96,25 +341,64 @@ python -m ml_platform.data `
   --max-samples 2000 `
   --seed 42
 
-python -c "from pathlib import Path; from ml_platform.data import validate_jsonl; [print(f'{p}: {validate_jsonl(p)} records') for p in (Path('data/processed/train.jsonl'), Path('data/processed/validation.jsonl'), Path('data/processed/test.jsonl'))]"
+python -c "from pathlib import Path; from ml_platform.data import validate_jsonl; [print(f'{p}: {validate_jsonl(p)} records') for p in (Path(r'data\processed\train.jsonl'), Path(r'data\processed\validation.jsonl'), Path(r'data\processed\test.jsonl'))]"
+```
 
+Linux/macOS:
+
+```bash
+python -m ml_platform.data \
+  --dataset HuggingFaceH4/ultrachat_200k \
+  --split train_sft \
+  --max-samples 2000 \
+  --seed 42
+
+python -c "from pathlib import Path; from ml_platform.data import validate_jsonl; [print(f'{p}: {validate_jsonl(p)} records') for p in (Path('data/processed/train.jsonl'), Path('data/processed/validation.jsonl'), Path('data/processed/test.jsonl'))]"
+```
+
+The dataset CLI defaults to the same dataset/split and uses a 10% validation,
+10% test split and seed 42. The downloader streams up to `--max-samples`, then
+splits deterministically; it requires at least three valid records. Pin the source
+revision with `--revision <dataset-revision>` for repeatability. Review the
+dataset's license and terms before use.
+
+Version data:
+
+```text
 dvc add data/processed
 dvc push
 dvc status
 ```
 
-This writes `train.jsonl`, `validation.jsonl`, `test.jsonl`, and `dataset-info.json` under `data/processed`. The default split is 80/10/10 with a fixed seed; `--revision` can pin the Hugging Face dataset revision. Review the dataset license and terms before use. To persist the dataset pointer in Git:
+Add the generated `data/processed.dvc` pointer and `.gitignore` changes to Git
+when intentionally versioning this dataset. `dvc status` should report no
+uncommitted data changes after a successful push; exact wording depends on DVC.
+To restore data on a clone, configure the local endpoint/credentials and run
+`dvc pull`.
 
-```powershell
-git add .gitignore data
-git commit -m "Track prepared instruction dataset with DVC"
-```
+**Common issues:** invalid or empty splits fail validation; check dataset name,
+split, revision, network, and dataset schema. DVC authentication failures usually
+mean endpoint or AWS credential mismatch; check MinIO logs and current-shell
+environment without printing credentials.
 
-On another checkout, first configure the DVC endpoint and AWS variables as above, then restore versioned data with `dvc pull`.
+## Training
 
-### 5. Fine-tune and register the model
+**Purpose:** fine-tune the chosen base model, log an MLflow run, and create adapter
+and merged artifacts.  
+**Prerequisites:** valid `train.jsonl` and `validation.jsonl`; install `.[training]`;
+reachable MLflow if tracking is required; sufficient local memory/storage.
 
-The standard LoRA path can run without a GPU, but CPU training of this model is resource-intensive. To try a small CPU development run, reduce the sample count in step 4 and consider a shorter sequence length with `--max-length 256`.
+The first training run calls `AutoTokenizer.from_pretrained` and
+`AutoModelForCausalLM.from_pretrained`; this downloads Qwen2.5-1.5B-Instruct
+implicitly from Hugging Face unless it is already cached. There is no separate
+model-download script in this repository. A model revision can be pinned with
+`--base-model-revision`.
+If you pin a revision, add `--base-model-revision <same-revision>` to both the
+training and evaluation commands.
+
+### LoRA training
+
+PowerShell:
 
 ```powershell
 python -m ml_platform.training `
@@ -125,9 +409,25 @@ python -m ml_platform.training `
   --output-dir artifacts\qwen-lora
 ```
 
-The trainer uses assistant-response tokens as targets, selects checkpoints using validation loss, logs parameters/metrics/artifacts to MLflow, and registers the model. The output includes `adapter`, `merged`, and `run-info.json`. For reproducible runs, supply a pinned `--base-model-revision` and use the same revision during evaluation.
+Linux/macOS:
 
-**Optional QLoRA:** use a compatible Linux/WSL2 NVIDIA CUDA environment, install the optional dependency, and add `--qlora`. QLoRA requires CUDA and `bitsandbytes`; it fails rather than falling back to CPU.
+```bash
+python -m ml_platform.training \
+  --base-model Qwen/Qwen2.5-1.5B-Instruct \
+  --train data/processed/train.jsonl \
+  --validation data/processed/validation.jsonl \
+  --dvc-pointer data/processed.dvc \
+  --output-dir artifacts/qwen-lora
+```
+
+The trainer defaults include one epoch, learning rate `2e-4`, batch size 1,
+gradient accumulation 8, max sequence length 1024, LoRA rank 16/alpha 32/dropout
+0.05, and seed 42. These are implementation defaults, not recommended production
+hyperparameters. Use `--help` to inspect arguments before changing a run.
+
+LoRA can use CPU code paths, but this model may train slowly or exceed available
+memory. With a visible CUDA GPU, standard LoRA moves the model to CUDA. QLoRA is
+explicitly rejected without CUDA and the optional `bitsandbytes` dependency:
 
 ```powershell
 python -m pip install -e ".[dev,training,data,qlora]"
@@ -135,36 +435,93 @@ python -m ml_platform.training `
   --base-model Qwen/Qwen2.5-1.5B-Instruct `
   --train data\processed\train.jsonl `
   --validation data\processed\validation.jsonl `
-  --dvc-pointer data\processed.dvc `
-  --output-dir artifacts\qwen-lora `
+  --output-dir artifacts\qwen-qlora `
   --qlora
 ```
 
-### 6. Evaluate against the held-out test set
+The QLoRA command should be run only in a supported CUDA environment. This
+repository does not pin a CUDA toolkit or a CUDA-specific PyTorch wheel index.
+Confirm `torch.cuda.is_available()` and `torch.version.cuda` before training.
 
-Set at least one threshold chosen for your task. These are acceptance criteria, not example model results; there are no pre-filled thresholds or fabricated metrics in this repository. Enter a number between 0 and 1 when prompted.
+**Expected artifacts:** the output directory contains `adapter/`, `merged/`, and
+`run-info.json`; MLflow logs run parameters/metrics/artifacts and registers the
+model under the configured model name. By default that name is
+`qwen2.5-1.5b-instruct-lora`. Exact GPU memory and run duration depend on hardware
+and data and are not documented as results.
+
+**Common issues:** Hugging Face access/download failure, missing files, incompatible
+PyTorch/CUDA, host memory exhaustion, and MLflow endpoint/bucket errors. Check
+traceback and MLflow logs; do not treat artifact directory creation alone as a
+successful quality result.
+
+## Evaluation, registry, and promotion
+
+**Purpose:** evaluate generated answers on the held-out test split and, only if
+quality evidence passes, publish the registered model.  
+**Prerequisites:** training output, test split, MLflow reachable, and at least one
+approved threshold for the selected task.
+
+Set thresholds based on task-specific validation and acceptance policy. Example
+syntax below uses an explicit value only to demonstrate configuration; it is not
+a recommended threshold and is not an observed score.
+
+PowerShell:
 
 ```powershell
-$env:EVAL_MIN_TOKEN_F1 = Read-Host "Approved minimum token F1 (0 to 1)"
+$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
 # Optional second gate:
-# $env:EVAL_MIN_EXACT_MATCH = Read-Host "Approved minimum exact match (0 to 1)"
-
+# $env:EVAL_MIN_EXACT_MATCH = "<approved-value-between-0-and-1>"
 $runInfo = Get-Content artifacts\qwen-lora\run-info.json -Raw | ConvertFrom-Json
+
+# If training pinned a base-model revision, pass the same revision to evaluation.
 python -m ml_platform.evaluation `
   --base-model Qwen/Qwen2.5-1.5B-Instruct `
   --adapter artifacts\qwen-lora\adapter `
   --test data\processed\test.jsonl `
   --output artifacts\evaluation.json `
   --run-id $runInfo.run_id
-if ($LASTEXITCODE -ne 0) { throw "Evaluation failed or a quality gate did not pass; do not promote." }
-$evaluationPath = "artifacts\evaluation.json"
+if ($LASTEXITCODE -ne 0) { throw "Evaluation failed or a quality gate did not pass." }
 ```
 
-Evaluation runs greedy generation and measures exact match, token F1, sample count, and generation time. It records the report and gate status against the training run in MLflow. A failed gate returns a non-zero exit code; do not promote that run. See [training and evaluation](documentation/training-evaluation.md) for metric limitations and reproducibility details.
+Linux/macOS:
 
-### 7. Publish the approved model to versioned storage
+```bash
+export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
+# Optional second gate:
+# export EVAL_MIN_EXACT_MATCH="<approved-value-between-0-and-1>"
+RUN_ID="$(python -c 'import json; print(json.load(open("artifacts/qwen-lora/run-info.json"))["run_id"])')"
 
-For local development, Compose creates and enables versioning on the `mlops-models` MinIO bucket. Keep the credentials and `MLFLOW_S3_ENDPOINT_URL` from step 3 set.
+# If training pinned a base-model revision, pass the same revision to evaluation.
+python -m ml_platform.evaluation \
+  --base-model Qwen/Qwen2.5-1.5B-Instruct \
+  --adapter artifacts/qwen-lora/adapter \
+  --test data/processed/test.jsonl \
+  --output artifacts/evaluation.json \
+  --run-id "$RUN_ID"
+```
+
+The report includes the observed metric values, run ID, model/revision, test file
+SHA-256, and test path. The evaluator's generation default is 256 new tokens and
+greedy decoding. At least one threshold must be set; a failed gate exits non-zero
+and records the gate state in the MLflow run when a run ID is supplied.
+
+### Base-model comparison limitation
+
+The current evaluation CLI requires `--adapter`; it does not implement a
+base-model-only evaluation mode or a paired comparison report. Do not represent
+the values from separate code changes or manual runs as an automated comparison.
+For a valid baseline, add and test a baseline mode that evaluates the identical
+test rows, prompt template, decoding settings, and hardware, then report both
+outputs and revisions.
+
+### Registry and promotion
+
+Model registration is performed during training by MLflow's `log_model` call.
+Promotion is a separate operation and requires the evaluation report to correspond
+to the registered run/version. Local MinIO bucket versioning is initialized by
+Compose; promotion rejects a bucket without versioning.
+
+PowerShell:
 
 ```powershell
 python -m ml_platform.promote `
@@ -174,22 +531,202 @@ python -m ml_platform.promote `
   --s3-prefix s3://mlops-models/approved
 ```
 
-Promotion verifies the evaluation evidence and configured quality gates against MLflow, downloads the registered merged model, publishes it under a version- and content-addressed S3 prefix, and assigns the MLflow `production` alias only after publication succeeds. Record the serving URI printed by the command. In AWS, use the private versioned model bucket created by Terraform instead of `mlops-models`.
+Linux/macOS:
 
-### 8. Run tests and lint
-
-```powershell
-pytest
-ruff check .
+```bash
+MODEL_NAME="$(python -c 'import json; print(json.load(open("artifacts/qwen-lora/run-info.json"))["model_name"])')"
+python -m ml_platform.promote \
+  --model-name "$MODEL_NAME" \
+  --run-id "$RUN_ID" \
+  --evaluation-json artifacts/evaluation.json \
+  --s3-prefix s3://mlops-models/approved
 ```
 
-These checks do not download a model or claim training/evaluation results. CI runs the same checks.
+For the Bash command, set `MODEL_NAME` from `run-info.json` or your registry. For
+local MinIO, keep `MLFLOW_TRACKING_URI`, `MLFLOW_S3_ENDPOINT_URL`, and compatible
+AWS credentials loaded in the current shell. Promotion checks run ID, model/base
+revision, test SHA-256, gate tag, and metric consistency before publishing an
+immutable content-addressed artifact and assigning the `production` alias.
+Successful command completion is not documented as having occurred in this repo.
 
-## Local inference and observability (optional)
+### Run the local sequential pipeline
 
-The gateway proxies to a separate vLLM server. The repository's KServe runtime pins `vllm/vllm-openai:v0.8.5`; local vLLM requires a compatible NVIDIA GPU/container runtime (typically Linux or WSL2 with NVIDIA Container Toolkit).
+The local orchestrator in `src/ml_platform/pipeline.py` runs data preparation,
+optional DVC versioning, training, and optional evaluation in order. It does not
+deploy or promote. Use this instead of running the separate data/training/
+evaluation commands when you want a single local invocation.
 
-In one terminal, start vLLM using the merged model produced in step 5:
+PowerShell:
+
+```powershell
+$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
+python -m ml_platform.pipeline `
+  --max-samples 2000 `
+  --dvc-remote-url s3://mlops-data/dvc `
+  --base-model Qwen/Qwen2.5-1.5B-Instruct `
+  --output-dir artifacts\qwen-lora `
+  --training-mode lora `
+  --version-data `
+  --evaluate-after-training `
+  --require-mlflow
+```
+
+Linux/macOS:
+
+```bash
+export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
+python -m ml_platform.pipeline \
+  --max-samples 2000 \
+  --dvc-remote-url s3://mlops-data/dvc \
+  --base-model Qwen/Qwen2.5-1.5B-Instruct \
+  --output-dir artifacts/qwen-lora \
+  --training-mode lora \
+  --version-data \
+  --evaluate-after-training \
+  --require-mlflow
+```
+
+Ensure the local DVC endpoint and MinIO/AWS-compatible credentials are configured
+as above. `--require-mlflow` checks `MLFLOW_TRACKING_URI`; the evaluation threshold
+is read from the environment. The command stops on a failed subprocess and leaves
+promotion as a separate review step. With defaults, the output directory contains
+`run-info.json`, adapter/merged model folders, and `evaluation.json`.
+
+## Kubeflow Pipelines and Airflow
+
+Neither a Kubeflow Pipelines control plane nor an Airflow Compose stack is included.
+The pipeline file compiles a KFP package; `airflow/launch_kfp.py` submits a run
+through the KFP SDK. The KFP component requests 4 CPU, 24 GiB RAM, and at least
+one GPU. It runs data preparation, DVC versioning, training, and evaluation; it
+does not promote.
+
+### Compile and submit a KFP pipeline
+
+**Prerequisites:** a running/reachable KFP endpoint; cluster image registry access;
+published root Docker image; KFP dependencies; service account `pipeline-runner`
+with DVC permissions; MLflow and DVC endpoints reachable from the component pod;
+GPU node and device plugin; at least one approved evaluation threshold. The
+launcher constructs `kfp.Client(host=...)` without repository-defined token or
+credential configuration; configure a KFP endpoint/proxy compatible with that
+client or add and validate authentication support before use.
+
+Build and publish the root image from the repository root. Replace the image
+placeholder with a registry path/tag you control; authenticate interactively and
+never place registry tokens in README commands.
+
+```powershell
+$env:MLOPS_PIPELINE_IMAGE = "ghcr.io/<owner>/<repository>:<tag>"
+docker build -t $env:MLOPS_PIPELINE_IMAGE -f Dockerfile .
+docker login ghcr.io -u "<registry-user>"
+docker push $env:MLOPS_PIPELINE_IMAGE
+```
+
+In the environment that can reach KFP, configure variables, then compile and
+submit. The launcher checks required values and uploads/creates a run from the
+generated package using `create_run_from_pipeline_package`.
+
+PowerShell:
+
+```powershell
+$env:MLOPS_PIPELINE_IMAGE = "ghcr.io/<owner>/<repository>:<tag>"
+$env:KFP_ENDPOINT = "https://<reachable-kfp-endpoint>"
+$env:MLFLOW_TRACKING_URI = "https://<reachable-mlflow-endpoint>"
+$env:DVC_REMOTE_URL = "s3://<dvc-bucket>/dvc"
+$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
+$env:TRAINING_MODE = "lora"
+$env:GPU_COUNT = "1"
+python kubeflow\pipeline.py
+python airflow\launch_kfp.py
+```
+
+Linux/macOS:
+
+```bash
+export MLOPS_PIPELINE_IMAGE="ghcr.io/<owner>/<repository>:<tag>"
+export KFP_ENDPOINT="https://<reachable-kfp-endpoint>"
+export MLFLOW_TRACKING_URI="https://<reachable-mlflow-endpoint>"
+export DVC_REMOTE_URL="s3://<dvc-bucket>/dvc"
+export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
+export TRAINING_MODE="lora"
+export GPU_COUNT=1
+python kubeflow/pipeline.py
+python airflow/launch_kfp.py
+```
+
+`python kubeflow/pipeline.py` writes `kubeflow/qwen_pipeline.yaml`. The
+`airflow/launch_kfp.py` launcher requires that file and submits a run. Inspect the
+KFP UI/API for run state and component logs; the launcher does not print a
+repository-defined success report. The KFP compiler also accepts optional
+`DATASET_REVISION`, `BASE_MODEL_REVISION`, `EVAL_MIN_EXACT_MATCH`, and `MAX_SAMPLES`.
+The KFP pipeline defaults to QLoRA and one GPU; choose `TRAINING_MODE=lora` for
+non-quantized training (the component still requests a GPU).
+
+**Common issues:** `MLOPS_PIPELINE_IMAGE` left at `REPLACE_OWNER`; KFP endpoint
+not reachable/authenticated; missing DVC/MLflow env; no threshold; GPU unschedulable;
+IRSA annotation not replaced; or model/data access denied.
+
+### Configure and trigger the Airflow DAG
+
+The DAG is `qwen_lora_lifecycle`, scheduled weekly at 02:00 according to its
+Airflow timezone, with catchup disabled and one retry after ten minutes. It expects
+the repository mounted at `/opt/mlops`, as used by its BashOperator. Airflow
+worker environment must include `KFP_ENDPOINT`; the DAG inherits worker
+environment variables (`append_env=True`) and supplies run parameters for the
+pipeline image, tracking URI, DVC remote, thresholds, training mode, and GPU count.
+
+The pinned requirements are `apache-airflow==2.10.5` and `kfp==2.12.1`.
+Airflow recommends installing with its version/Python-specific constraints file;
+the example below is for Python 3.11 and is external to this repository:
+
+```bash
+python3.11 -m venv .airflow-venv
+source .airflow-venv/bin/activate
+python -m pip install -r airflow/requirements.txt \
+  --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt
+python -m pip install -e ".[orchestration]"
+```
+
+Install this in the Airflow environment and mount/copy the repository at
+`/opt/mlops`. Configure `KFP_ENDPOINT` and other required runtime settings through
+the Airflow worker's approved environment/secret mechanism. Do not place
+credentials in DAG parameters.
+
+Verify discovery and trigger with approved parameter values:
+
+```bash
+airflow dags list
+airflow dags trigger qwen_lora_lifecycle --conf '{
+  "max_samples": 2000,
+  "dataset_revision": "",
+  "base_model_revision": "",
+  "mlflow_tracking_uri": "https://<reachable-mlflow-endpoint>",
+  "eval_min_token_f1": "<approved-value-between-0-and-1>",
+  "eval_min_exact_match": "",
+  "dvc_remote_url": "s3://<dvc-bucket>/dvc",
+  "training_mode": "lora",
+  "gpu_count": 1,
+  "pipeline_image": "ghcr.io/<owner>/<repository>:<tag>"
+}'
+airflow dags list-runs -d qwen_lora_lifecycle
+```
+
+These are Airflow CLI invocations, not a tested local Airflow deployment. The
+Airflow DAG itself has no repository unit test. Check Airflow task logs and the
+KFP UI for the launched run and component-level failures.
+
+## Serving
+
+The `serving/Dockerfile` builds the FastAPI gateway image. The KServe runtime
+manifest pins `vllm/vllm-openai:v0.8.5`. Local Compose does not start either
+container. The KServe and gateway manifests contain image, repository, IRSA,
+secret, and model URI placeholders that must be replaced or provisioned.
+
+### Local vLLM and gateway
+
+**Prerequisites:** merged model from training, Docker with NVIDIA GPU support for
+the example command, vLLM image access, and installed Python package.
+
+Start vLLM in one terminal (PowerShell):
 
 ```powershell
 $modelPath = (Resolve-Path .\artifacts\qwen-lora\merged).Path
@@ -199,156 +736,793 @@ docker run --rm --gpus all -p 8000:8000 `
   --model /mnt/models --served-model-name qwen-instruct
 ```
 
-In a second terminal, activate the Python environment and run the gateway. Set a local-only token so inference and feedback routes require authentication.
+`--gpus all` requires NVIDIA Container Toolkit/compatible Docker GPU support.
+The repository does not document a validated CPU vLLM image command.
+
+Start the gateway in another terminal:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
 $env:VLLM_BASE_URL = "http://localhost:8000"
-$env:GATEWAY_API_TOKEN = "replace-with-a-local-development-token"
-python -m uvicorn ml_platform.gateway:app --host 0.0.0.0 --port 8080
+# Set a local-only token securely if you want to enforce authentication:
+$env:GATEWAY_API_TOKEN = "<local-development-token>"
+python -m uvicorn ml_platform.gateway:app --host 127.0.0.1 --port 8080
 ```
 
-In a third terminal, send a request through the gateway:
+Linux/macOS:
+
+```bash
+export VLLM_BASE_URL="http://localhost:8000"
+export GATEWAY_API_TOKEN="<local-development-token>"
+python -m uvicorn ml_platform.gateway:app --host 127.0.0.1 --port 8080
+```
+
+When `GATEWAY_API_TOKEN` is unset, protected endpoints are not authenticated by
+the application. Do not expose that configuration outside a trusted local test.
+`VLLM_API_TOKEN` is optional and is sent only to the upstream when set.
+
+### Test model and chat endpoints
+
+The gateway proxies `GET /v1/models` and `POST /v1/chat/completions` to the
+configured vLLM base URL. The gateway's health response is
+`{"status":"ok"}`. Model/chat response contents depend on the running model.
+
+PowerShell (use `curl.exe`, not the PowerShell alias):
 
 ```powershell
-$headers = @{ Authorization = "Bearer replace-with-a-local-development-token" }
-$body = @{
-  model = "qwen-instruct"
-  messages = @(@{ role = "user"; content = "Say hello." })
-} | ConvertTo-Json -Depth 6
-Invoke-RestMethod -Uri http://localhost:8080/v1/chat/completions `
-  -Method Post -ContentType "application/json" -Headers $headers -Body $body
+curl.exe -i http://127.0.0.1:8080/health
+curl.exe -i -H "Authorization: Bearer $env:GATEWAY_API_TOKEN" `
+  http://127.0.0.1:8080/v1/models
+
+$body = '{"model":"qwen-instruct","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
+curl.exe -i -X POST http://127.0.0.1:8080/v1/chat/completions `
+  -H "Authorization: Bearer $env:GATEWAY_API_TOKEN" `
+  -H "Content-Type: application/json" `
+  --data-binary $body
 ```
 
-Start Prometheus and Grafana with `docker compose up -d prometheus grafana`. Open Prometheus at `http://localhost:9090` and Grafana at `http://localhost:3000`; local Grafana credentials are in `.env.example`. The gateway exports request counts, errors, latency, approximate prompt-size telemetry, and aggregate labeled-feedback scores; it does not log prompt or completion text. Configure valid `DRIFT_REFERENCE_BINS` and `DRIFT_REFERENCE_COUNTS` from an observed training-corpus profile to enable PSI. The `/quality/feedback` endpoint accepts sensitive reference text, so protect it and submit only trusted labels.
+Linux/macOS:
 
-Stop the local containers with `docker compose down`; named volumes are retained. `docker compose down --volumes` also deletes local MLflow, MinIO, Prometheus, and Grafana data.
+```bash
+curl -i http://127.0.0.1:8080/health
+curl -i -H "Authorization: Bearer ${GATEWAY_API_TOKEN}" \
+  http://127.0.0.1:8080/v1/models
+curl -i -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer ${GATEWAY_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  --data '{"model":"qwen-instruct","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
+```
 
-## Kubeflow Pipelines and Airflow (optional)
+**Expected signal:** health returns HTTP 200 and JSON status `ok`; `/v1/models`
+and chat responses are relayed from upstream. If the gateway cannot reach vLLM,
+it returns 502. A non-200 upstream response is relayed with its status. The
+gateway strips the caller's Authorization header and uses `VLLM_API_TOKEN` only
+when configured.
 
-The KFP pipeline runs data preparation, DVC versioning, training, and evaluation inside a Kubernetes pod. It requires a reachable MLflow endpoint, an S3 DVC remote, the `pipeline-runner` service account with IRSA, GPU capacity, and at least one approved evaluation threshold. The pipeline image must be published to a registry visible to the cluster. `localhost` endpoints from the developer machine will not be reachable from the pod.
+Example request and response shapes (the model list and generated completion are
+returned by the configured vLLM server; the placeholders below are not observed
+responses):
 
-Install the orchestration extra locally, build and push the pipeline image, then compile and submit one run. Replace the image, endpoint, bucket, and threshold values with your environment's values:
+```http
+GET /v1/models
+Authorization: Bearer <gateway-token>
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"id": "qwen-instruct", "object": "model", "owned_by": "<upstream-value>"}
+  ]
+}
+```
+
+```http
+POST /v1/chat/completions
+Authorization: Bearer <gateway-token>
+Content-Type: application/json
+```
+
+```json
+{
+  "model": "qwen-instruct",
+  "messages": [{"role": "user", "content": "Say hello."}],
+  "stream": false
+}
+```
+
+The upstream returns an OpenAI-compatible completion object; its ID, timestamps,
+usage fields, finish reason, and generated text are runtime/model-dependent.
+Setting `"stream": true` forwards server-sent-event chunks from upstream.
+
+The feedback endpoint has this request/response shape:
+
+```http
+POST /quality/feedback
+Authorization: Bearer <gateway-token>
+Content-Type: application/json
+```
+
+```json
+{
+  "prediction": "The artifact is immutable.",
+  "reference": "This artifact is immutable."
+}
+```
+
+```json
+{"exact_match": 0.0, "token_f1": 0.75}
+```
+
+It accepts non-empty strings, computes both scores, and updates aggregate
+counters; it does not persist the submitted text. Protect it and treat references
+as sensitive.
+
+### Build gateway image
+
+From the repository root:
+
+```text
+docker build -t <registry>/<owner>/<repository>:<tag>-gateway -f serving/Dockerfile .
+```
+
+PowerShell and Linux/macOS use the same Docker command. The image installs the
+base project dependencies and runs Uvicorn as a non-root user on port 8080.
+The root `Dockerfile` instead includes training, orchestration, and data extras
+and is used by pipeline/rollback manifests. CI is configured to publish both
+images only on tag pushes; no CI result is asserted here.
+
+### KServe deployment and canary
+
+**Prerequisites:** a running cluster with compatible KServe CRDs/runtime, vLLM
+GPU support, S3 access through the `qwen-model-reader` service account, and a
+promoted immutable model URI. None of those control planes is installed by the
+repository.
+
+1. Replace the model URI in `kubernetes/serving/kustomization.yaml` with the
+   exact immutable `serving_storage_uri` recorded on the promoted MLflow version.
+2. Replace the IRSA role ARN in
+   `kubernetes/serving/model-reader-serviceaccount.yaml`.
+3. Ensure namespace `ml-serving` and KServe CRDs exist.
+4. Apply the Kustomize resources:
+
+```text
+kubectl apply -k kubernetes/serving
+kubectl get inferenceservice qwen-instruct -n ml-serving
+kubectl get pods,services -n ml-serving
+```
+
+**Expected signal:** the InferenceService reaches Ready and the predictor pod is
+running. These signals have not been observed in this documentation update.
+Check `kubectl describe inferenceservice qwen-instruct -n ml-serving` and pod
+events for scheduling, image, model download, and runtime failures.
+
+Canary traffic is declared as zero initially. KServe's predictor
+`canaryTrafficPercent` is the configured field. After a stable revision is
+serving and reviewed, set a small approved percentage in
+`kubernetes/serving/inferenceservice.yaml` and apply through your reviewed
+GitOps flow. The provided rollback CronJob patches that percentage back to zero
+when configured error-ratio or P95 thresholds are breached. It requires its
+container image, Prometheus endpoint, KServe resource, and narrow RBAC to be
+correct. It does not restore an old artifact URI by itself.
+
+### Expose and test the cluster endpoint
+
+The repository does not include an Ingress, LoadBalancer, DNS, or TLS manifest.
+For a temporary, local test, forward the gateway Service (after gateway deployment):
+
+```text
+kubectl port-forward -n ml-serving svc/inference-telemetry-gateway 8080:8080
+```
+
+In another terminal, run the same `/health`, `/v1/models`, and
+`/v1/chat/completions` curl commands above against `http://127.0.0.1:8080`.
+For an external endpoint, configure ingress/load balancing, TLS, DNS,
+authentication, and network policy according to the cluster's chosen setup.
+
+## Monitoring
+
+### Local Prometheus and Grafana
+
+**Purpose:** inspect gateway metrics locally.  
+**Prerequisites:** Compose stack and gateway running on host port 8080.
+
+```text
+docker compose up -d prometheus grafana
+docker compose ps
+```
+
+Prometheus is configured to scrape `host.docker.internal:8080/metrics` every
+15 seconds. Open Prometheus at `http://localhost:9090` and Grafana at
+`http://localhost:3000`. Grafana credentials come from `.env` (defaults in
+`.env.example` are development-only). The provisioned datasource/dashboard is
+mounted from `monitoring/grafana/`.
+
+The gateway exports request counts, request-duration histogram, approximate
+prompt character sizes, feedback aggregates, and prompt-size PSI when configured.
+The Compose Prometheus scrape configuration does not scrape GPU/DCGM metrics.
+
+### Kubernetes Prometheus Operator and GPU metrics
+
+`kubernetes/monitoring/servicemonitors.yaml` defines ServiceMonitor and
+PrometheusRule resources; `dcgm-exporter.yaml` defines a DCGM DaemonSet, Service,
+and ServiceMonitor. These require the Prometheus Operator CRDs and a monitoring
+stack configured to select label `release: prometheus`. These manifests are not
+Helm installation instructions.
+
+After installing a compatible operator, creating the `monitoring` namespace, and
+verifying GPU nodes/device access:
+
+```text
+kubectl apply -f kubernetes/monitoring/dcgm-exporter.yaml
+kubectl apply -f kubernetes/monitoring/servicemonitors.yaml
+kubectl get pods,services -n monitoring
+kubectl get servicemonitor,prometheusrule -A
+```
+
+The DCGM manifest exports GPU telemetry on port 9400. Its presence does not prove
+GPU telemetry is being scraped; verify Prometheus targets and query available
+DCGM metrics in the chosen monitoring stack. For a direct exporter inspection:
+
+```text
+kubectl port-forward -n monitoring svc/dcgm-exporter 9400:9400
+```
+
+In another terminal, run `curl.exe http://127.0.0.1:9400/metrics` in PowerShell
+or `curl http://127.0.0.1:9400/metrics` on Linux/macOS.
+Confirm the output contains GPU metrics from the deployed exporter version, then
+query those observed metric names in Prometheus. No Grafana GPU dashboard is
+provided.
+
+### OpenTelemetry and latency/error monitoring
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the HTTP OTLP endpoint of an externally
+available collector. The gateway only adds its batch span processor when this
+setting is non-empty. No collector is included in Compose or Kubernetes manifests.
+
+PowerShell:
 
 ```powershell
-python -m pip install -e ".[orchestration]"
-$env:MLOPS_PIPELINE_IMAGE = "ghcr.io/<owner>/enterprise-mlops-platform:0.1.0"
-docker login ghcr.io -u "<github-user>"
-docker build -t $env:MLOPS_PIPELINE_IMAGE -f Dockerfile .
-docker push $env:MLOPS_PIPELINE_IMAGE
-
-$env:KFP_ENDPOINT = "https://<reachable-kubeflow-pipelines-endpoint>"
-$env:MLFLOW_TRACKING_URI = "https://<reachable-mlflow-endpoint>"
-$env:DVC_REMOTE_URL = "s3://<terraform-dvc-bucket>/dvc"
-$env:EVAL_MIN_TOKEN_F1 = Read-Host "Approved minimum token F1 (0 to 1)"
-$env:TRAINING_MODE = "lora"
-$env:GPU_COUNT = "1"
-python kubeflow\pipeline.py
-python airflow\launch_kfp.py
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = "http://<reachable-otlp-collector>:4318"
 ```
 
-Replace the placeholder values before running the commands. `docker login` prompts for registry credentials; use a short-lived token with package-write access. Use `TRAINING_MODE=qlora` only if the published image includes the `qlora` extra and the cluster's GPU/CUDA setup supports it. The launcher submits a run; it does not promote the result.
+Linux/macOS:
 
-After the run finishes and its evaluation gate passes, use the MLflow run ID shown in the KFP/MLflow UI to retrieve the logged release files and promote from an environment with model-bucket write access:
-
-```powershell
-$runId = Read-Host "Passing MLflow run ID"
-python -c "from mlflow import MlflowClient; c=MlflowClient(); c.download_artifacts('$runId', 'run-info.json', 'artifacts/release'); c.download_artifacts('$runId', 'evaluation/evaluation.json', 'artifacts/release')"
-$runInfo = Get-Content artifacts\release\run-info.json -Raw | ConvertFrom-Json
-$evaluationPath = "artifacts\release\evaluation\evaluation.json"
-python -m ml_platform.promote `
-  --model-name $runInfo.model_name `
-  --run-id $runInfo.run_id `
-  --evaluation-json $evaluationPath `
-  --s3-prefix "s3://<terraform-model-bucket>/approved"
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://<reachable-otlp-collector>:4318"
 ```
 
-Keep the `MLFLOW_TRACKING_URI`, AWS credentials/role, and model-bucket write access configured for that shell. Do not promote if the MLflow run does not show a passing gate.
+Restart the gateway after setting the variable. Verify spans in the selected
+collector/backend; there is no collector UI or trace backend provisioned here.
+The gateway metrics include:
 
-The Airflow DAG is in `airflow/dags/qwen_lifecycle.py`; it invokes the same compile-and-submit launcher. Install `airflow/requirements.txt` in a supported Linux Airflow environment using the matching official Airflow constraints file, mount this repository at `/opt/mlops`, and configure non-empty DAG parameters for the KFP image, KFP endpoint, MLflow URI, DVC URI, and quality threshold. The repository does not include an Airflow Compose stack or install cluster prerequisites automatically.
+- `ml_inference_requests_total` with method and success/error labels
+- `ml_inference_request_duration_seconds`
+- `ml_inference_prompt_characters`
+- drift and aggregate feedback metrics
+
+The repository's alert rules use an error ratio over 5% for 5 minutes, P95 latency
+over 2 seconds for 10 minutes, and labeled feedback token-F1 below 0.5 with at
+least 20 samples. These are example configured thresholds—not a declared SLO.
+
+### Prompt-size drift
+
+To enable PSI, set `DRIFT_REFERENCE_BINS` to ascending positive integer prompt-size
+boundaries and `DRIFT_REFERENCE_COUNTS` to one non-negative count per bin plus
+one, with a non-zero total. Example shapes (replace with observed training
+baseline values):
+
+```text
+DRIFT_REFERENCE_BINS=<comma-separated-ascending-boundaries>
+DRIFT_REFERENCE_COUNTS=<comma-separated-counts-one-longer-than-bins>
+```
+
+The gateway computes PSI after at least 100 observed requests. This measures a
+prompt-length proxy only; it is not semantic drift detection. Invalid configured
+baselines fail gateway startup rather than silently disabling the metric.
+
+### Quality feedback
+
+`POST /quality/feedback` accepts non-empty `prediction` and `reference` strings
+and returns exact match and token F1. It updates counters but does not persist
+the strings. Protect the endpoint and treat submitted references as sensitive.
 
 ## AWS EKS deployment
 
-The Terraform example creates an EKS cluster, DVC and model buckets, and IRSA roles. It does not install KServe, Kubeflow, Argo CD, Prometheus/Grafana, Knative, or NVIDIA device plugins. Review [deployment](documentation/deployment.md) and [cost notes](documentation/costs.md) first; EKS, NAT, GPU, and storage incur charges.
+> [!WARNING]
+> Terraform creates billable AWS resources. Review region support, quotas, the
+> generated plan, and current AWS pricing before applying. Kubernetes add-ons
+> must be installed separately. No end-to-end EKS deployment is claimed.
 
-1. Configure AWS credentials and verify the target account. Copy and edit the Terraform variables:
+### Configure credentials and Terraform
 
-   ```powershell
-   aws sts get-caller-identity
-   Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
-   notepad terraform\terraform.tfvars
-   # Enable/configure gpu_node_groups in terraform.tfvars if KServe will serve on GPU nodes.
-   Set-Location terraform
-   terraform init
-   terraform fmt -check -recursive
-   terraform validate
-   terraform plan -out=dev.tfplan
-   # Review the plan before applying; this creates billable AWS resources.
-   terraform apply dev.tfplan
-   $cluster = terraform output -raw cluster_name
-   $dvcBucket = terraform output -raw dvc_bucket_name
-   $modelBucket = terraform output -raw model_bucket_name
-   $dvcRole = terraform output -raw dvc_writer_role_arn
-   $modelRole = terraform output -raw model_reader_role_arn
-   # Match this value to aws_region in terraform.tfvars.
-   $region = "us-west-2"
-   aws eks update-kubeconfig --region $region --name $cluster
-   kubectl get nodes
-   Set-Location ..
-   ```
+**Prerequisites:** AWS CLI, Terraform `>=1.7.0`, authorized AWS principal, a target
+region with three available AZs, and permission to create the planned resources.
 
-2. Install and configure the cluster prerequisites for the KServe version you select: Kubeflow Pipelines, KServe/vLLM runtime, GPU device plugin and GPU nodes, Argo CD, and Prometheus/Grafana. Validate installed CRDs and runtime compatibility in staging.
-3. Replace the role ARN placeholders in `kubernetes\kubeflow\pipeline-serviceaccount.yaml` and `kubernetes\serving\model-reader-serviceaccount.yaml` with `$dvcRole` and `$modelRole`. Apply those manifests after creating their namespaces in step 7. Configure the pipeline run to use `pipeline-runner` in namespace `kubeflow`; DVC uses its IRSA role.
-4. Build and push the pipeline and gateway images to a private registry. For GHCR, authenticate with `docker login ghcr.io -u "<github-user>"` and push with these commands after replacing the registry path:
+Configure a named AWS CLI profile interactively. Do not paste credentials into
+the README, shell command, or Terraform variables:
 
-   ```powershell
-   $registry = "ghcr.io/<owner>/enterprise-mlops-platform:0.1.0"
-   docker build -t $registry -f Dockerfile .
-   docker push $registry
-   $gatewayImage = "ghcr.io/<owner>/enterprise-mlops-platform:0.1.0-gateway"
-   docker build -t $gatewayImage -f serving\Dockerfile .
-   docker push $gatewayImage
-   ```
+```text
+aws configure --profile mlops-dev
+aws sts get-caller-identity --profile mlops-dev
+```
 
-   Update image references in `kubernetes\monitoring\gateway-deployment.yaml`, `kubernetes\monitoring\canary-rollback.yaml`, and `kubernetes\argocd\application.yaml`. The example references are placeholders.
-5. Promote a passing evaluation to the Terraform model bucket from an authenticated environment with narrowly scoped S3 write access:
+PowerShell:
 
-   ```powershell
-   # For a KFP run, download run-info.json and evaluation/evaluation.json as shown above.
-   # For the local workflow, $evaluationPath is set in step 6.
-   # The MLflow server must be reachable and AWS credentials must allow model-bucket writes.
-   Remove-Item Env:MLFLOW_S3_ENDPOINT_URL -ErrorAction SilentlyContinue
-   python -m ml_platform.promote `
-     --model-name $runInfo.model_name `
-     --run-id $runInfo.run_id `
-     --evaluation-json $evaluationPath `
-     --s3-prefix "s3://$modelBucket/approved"
-   ```
+```powershell
+$env:AWS_PROFILE = "mlops-dev"
+Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
+Set-Location terraform
+terraform init
+terraform fmt -check -recursive
+terraform validate
+terraform plan -out=dev.tfplan
+terraform show dev.tfplan
+```
 
-   Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_DEFAULT_REGION` using a secure credential provider, and set `MLFLOW_TRACKING_URI` to the correct tracking server. Do not point `MLFLOW_S3_ENDPOINT_URL` at local MinIO when publishing to AWS; the publisher uses that variable as the S3 endpoint. Do not put credentials in manifests or commit `.env`/`terraform.tfvars`.
-6. Copy the exact immutable `serving_storage_uri` recorded on the promoted MLflow model version into `model-storage-uri` in `kubernetes\serving\kustomization.yaml`. Update the Argo CD repository URL in `kubernetes\argocd\application.yaml`, commit/push the reviewed Git change, and apply the Application manifest:
+Linux/macOS:
 
-   ```powershell
-   kubectl apply -f kubernetes\argocd\application.yaml
-   ```
+```bash
+export AWS_PROFILE=mlops-dev
+cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+cd terraform
+terraform init
+terraform fmt -check -recursive
+terraform validate
+terraform plan -out=dev.tfplan
+terraform show dev.tfplan
+```
 
-   For a direct staging apply instead of GitOps, use `kubectl apply -k kubernetes\serving` and skip the Argo CD sync.
-7. Create the `ml-serving` namespace if it does not already exist. Provision `inference-gateway-auth` (and `inference-backend-auth` if backend authentication is enabled) using your approved secret manager before applying the gateway deployment; the gateway auth secret is required by its manifest. Then apply the manifests after confirming image names and network-policy namespace selectors:
+The defaults in `terraform/variables.tf` are name `mlops-dev`, region
+`us-west-2`, EKS Kubernetes version `1.34`, CPU type `m7i.large`, and no GPU
+node group. Verify that the configured EKS version is currently supported in the
+selected account/region before planning. The Terraform network module enables a
+single NAT gateway and requires three AZs. The EKS API endpoint is configured
+for both public and private access; restrict public access to approved CIDRs
+before using this as anything beyond a reviewed development baseline.
 
-   ```powershell
-   kubectl create namespace ml-serving --dry-run=client -o yaml | kubectl apply -f -
-   kubectl create namespace kubeflow --dry-run=client -o yaml | kubectl apply -f -
-   kubectl apply -f kubernetes\kubeflow\pipeline-serviceaccount.yaml
-   kubectl apply -f kubernetes\monitoring\gateway-deployment.yaml
-   kubectl apply -f kubernetes\monitoring\gateway-networkpolicy.yaml
-   kubectl get inferenceservice -n ml-serving
-   kubectl get pods,services -n ml-serving
-   ```
+### Optional GPU node group
 
-   For a direct staging deployment, also run `kubectl apply -k kubernetes\serving`; Argo CD users should let the Application sync that path. Apply `kubernetes\monitoring\servicemonitors.yaml` and `kubernetes\monitoring\canary-rollback.yaml` only after installing the Prometheus Operator and reviewing their image, RBAC, and Prometheus endpoint settings. Canary traffic starts at zero; increase it only after observing service and quality signals. Keep the previous immutable artifact available for rollback.
+To use the repo's commented example in `terraform/terraform.tfvars.example`, add
+the following block to the local `terraform.tfvars` after confirming regional
+availability, quota, and cost:
 
-Terraform commands, resource names, and manifest schemas are environment-specific. See [deployment guide](documentation/deployment.md), [troubleshooting](documentation/troubleshooting.md), and [cost notes](documentation/costs.md) before using a cloud account.
+```hcl
+gpu_node_groups = {
+  gpu = {
+    instance_types = ["g5.2xlarge"]
+    min_size       = 0
+    max_size       = 1
+    desired_size   = 1
+  }
+}
+```
 
-## License and security
+The sample SKU is an example in the repository, not a guarantee of availability.
+One GPU is sufficient for a single KFP training task or one KServe replica, but
+not necessarily both concurrently. The NVIDIA device plugin/operator is not
+installed by Terraform or these manifests; install a compatible upstream
+component before expecting `nvidia.com/gpu` scheduling.
 
-Review the Qwen model license, dataset licensing, and organizational usage policy before training or serving. Use workload identity/IRSA and a secrets manager in AWS; do not put credentials in manifests, `.env` files committed to Git, or Terraform state shared without encryption and access controls.
+### Apply and connect to EKS
+
+After reviewing the plan and confirming its account/region:
+
+```text
+terraform apply dev.tfplan
+terraform output
+```
+
+Capture outputs without committing them:
+
+```powershell
+$cluster = terraform output -raw cluster_name
+$dvcBucket = terraform output -raw dvc_bucket_name
+$modelBucket = terraform output -raw model_bucket_name
+$dvcRole = terraform output -raw dvc_writer_role_arn
+$modelRole = terraform output -raw model_reader_role_arn
+$region = "us-west-2"
+aws eks update-kubeconfig --region $region --name $cluster
+kubectl get nodes
+Set-Location ..
+```
+
+Linux/macOS:
+
+```bash
+cluster="$(terraform output -raw cluster_name)"
+dvc_bucket="$(terraform output -raw dvc_bucket_name)"
+model_bucket="$(terraform output -raw model_bucket_name)"
+dvc_role="$(terraform output -raw dvc_writer_role_arn)"
+model_role="$(terraform output -raw model_reader_role_arn)"
+region="us-west-2" # Match aws_region in terraform.tfvars.
+aws eks update-kubeconfig --region "$region" --name "$cluster"
+kubectl get nodes
+cd ..
+```
+
+**Expected signal:** `kubectl get nodes` lists the EKS worker nodes as Ready.
+If access fails, check AWS identity, EKS access policy/cluster access entries,
+region, cluster name, and kubeconfig context.
+
+### Install cluster prerequisites
+
+Terraform does not install Kubeflow Pipelines, KServe, vLLM, Argo CD, Prometheus
+Operator/Grafana, ingress, or the NVIDIA device plugin. The repository contains
+Kubernetes manifests for selected application resources, not charts or versions
+for these prerequisites. Choose mutually compatible upstream versions, follow
+their official installation docs, and verify CRDs before applying this repo's
+resources. No exact `helm install` commands can be sourced from this repository.
+
+### Apply project resources
+
+Before applying:
+
+- Replace IRSA role ARN placeholders in
+  `kubernetes/kubeflow/pipeline-serviceaccount.yaml` and
+  `kubernetes/serving/model-reader-serviceaccount.yaml` using Terraform outputs.
+- Replace the model storage URI in `kubernetes/serving/kustomization.yaml` with
+  the immutable approved URI.
+- Replace image references in gateway and rollback manifests with built images.
+- Replace the Git repository URL in `kubernetes/argocd/application.yaml`.
+- Create secrets through your approved secret manager; do not put values in Git.
+- Confirm ingress and monitoring namespace labels match the NetworkPolicy.
+
+Create namespaces and apply the DVC service account:
+
+```powershell
+kubectl create namespace kubeflow --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f kubernetes\kubeflow\pipeline-serviceaccount.yaml
+kubectl apply -k kubernetes\serving
+```
+
+`kubectl apply -k kubernetes/serving` includes `ml-serving`, model reader identity,
+runtime, and InferenceService. It requires KServe CRDs and the updated immutable
+URI/role ARN. Configure KFP runs to use service account `pipeline-runner` in
+namespace `kubeflow`.
+
+Create the gateway secret from a token file exported by your approved secret
+manager. The following prompts for the file path; it does not print the token.
+Then apply the gateway resources.
+
+PowerShell:
+
+```powershell
+$secretFile = Read-Host "Path to protected token file"
+kubectl create secret generic inference-gateway-auth -n ml-serving --from-file="api-token=$secretFile"
+kubectl apply -f kubernetes/monitoring/gateway-deployment.yaml
+kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
+```
+
+Linux/macOS:
+
+```bash
+read -r -p "Path to protected token file: " secret_file
+kubectl create secret generic inference-gateway-auth -n ml-serving --from-file="api-token=$secret_file"
+kubectl apply -f kubernetes/monitoring/gateway-deployment.yaml
+kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
+```
+
+The backend token secret is optional in the manifest; create
+`inference-backend-auth` only if you configure the backend token. Verify deployment:
+
+```text
+kubectl get inferenceservice,pods,services -n ml-serving
+kubectl describe inferenceservice qwen-instruct -n ml-serving
+```
+
+### Argo CD
+
+Argo CD itself is an external prerequisite. After installing it, replace
+`REPLACE_ORG/REPLACE_REPO` in `kubernetes/argocd/application.yaml`, commit/push
+the serving configuration, then apply:
+
+```text
+kubectl apply -f kubernetes/argocd/application.yaml
+kubectl get application qwen-inference -n argocd
+```
+
+The manifest targets `main`, uses automated sync and self-heal, and sets
+`prune: false`. Confirm Argo CD can read the repository and the serving path is
+configured for the intended environment.
+
+### Monitoring and rollback on EKS
+
+After installing a Prometheus Operator compatible with `ServiceMonitor` and
+`PrometheusRule`, check/update the Prometheus URL in the rollback manifest and
+replace its image placeholder. Then:
+
+```text
+kubectl apply -f kubernetes/monitoring/servicemonitors.yaml
+kubectl apply -f kubernetes/monitoring/dcgm-exporter.yaml
+kubectl apply -f kubernetes/monitoring/canary-rollback.yaml
+kubectl get servicemonitor,prometheusrule -A
+kubectl get cronjob qwen-canary-safety-check -n ml-serving
+```
+
+Do not install the rollback CronJob until gateway metrics exist, Prometheus is
+reachable from the job, KServe CRDs exist, and its service account can patch only
+the target InferenceService. Missing Prometheus results intentionally cause a
+failed check, not an assumed healthy canary.
+
+### Test the EKS endpoint
+
+The repo has no ingress/load-balancer or TLS resource. Start a temporary
+port-forward after the gateway Service is ready:
+
+```text
+kubectl port-forward -n ml-serving svc/inference-telemetry-gateway 8080:8080
+```
+
+Then use the local API tests under [Serving](#serving). For a real endpoint,
+provision ingress/load-balancing, DNS, TLS, and authentication separately.
+
+## Benchmark methodology and result templates
+
+No measured benchmark results are stored in the repository.
+
+### Model quality benchmark
+
+1. Freeze and record dataset and base-model revisions; retain the test SHA-256.
+2. Keep the held-out test split out of threshold tuning.
+3. Run greedy generation with `max_new_tokens=256` unless the run explicitly records another setting.
+4. Record sample count, exact match, normalized token F1, and mean generation seconds.
+5. Record hardware, CUDA/PyTorch/Transformers versions, seed, thresholds, and MLflow run ID.
+6. Compare base model and adapter only after implementing a baseline path that uses identical prompts and decoding. The present evaluator requires an adapter.
+7. Preserve the JSON report and MLflow gate status. A passing test suite is not a model benchmark.
+
+| Field | Observed value |
+|---|---|
+| Run ID / model revision | `<value>` |
+| Dataset revision / test SHA-256 | `<value>` |
+| Samples | `<value>` |
+| Exact match / threshold | `<value>` |
+| Token F1 / threshold | `<value>` |
+| Mean generation seconds | `<value>` |
+| Hardware/software | `<value>` |
+| Gate status | `<passed / failed / not run>` |
+
+Exact match and token F1 are token-normalized metrics, not human preference or an
+LLM-as-judge score.
+
+### Inference performance benchmark
+
+Pin the merged model URI, vLLM image, GPU SKU/count, context limit, gateway image,
+request token lengths, and concurrency. Warm the model; measure low/expected/peak
+concurrency and sustained traffic. Capture time-to-first-token, inter-token and
+end-to-end P50/P95/P99, request error rate, RPS, input/output tokens per second,
+GPU utilization/memory, and model cold-start duration. Use a load generator for
+per-request distributions; Prometheus histogram metrics alone do not measure
+TTFT/inter-token timings. Define SLOs separately and label runs, not assumptions.
+
+| Field | Observed value |
+|---|---|
+| Model URI / runtime image / GPU | `<value>` |
+| Prompt and output token ranges | `<value>` |
+| Warm-up / duration / concurrency | `<value>` |
+| End-to-end P50/P95/P99 | `<value>` |
+| TTFT / inter-token P50/P95/P99 | `<value>` |
+| RPS / tokens per second / errors | `<value>` |
+| GPU utilization / memory / cold start | `<value>` |
+
+## GPU resources and cost
+
+The KServe manifests request one GPU, 4–8 CPU, and 16–32 GiB memory. The KFP
+task requests 4 CPU, 24 GiB memory, and one or more GPUs (`GPU_COUNT`).
+Terraform's default has only CPU nodes and an empty GPU node group. GPU SKU,
+availability, utilization, EBS, networking, storage, and region pricing are
+environment-dependent; there is no repository-verified cost estimate.
+
+Measure actual spend for the same billing period across:
+
+| Cost category | Capture / estimate basis |
+|---|---|
+| EKS | Control-plane hours plus CPU/GPU worker instance-hours |
+| Networking | Single NAT gateway hours/data, load balancers, cross-AZ and public transfer |
+| Storage | EBS volume/IOPS, S3 GB-month and request count, model artifact transfer |
+| Registry/observability | Image storage/transfer, logs, metrics storage and ingestion |
+| Training | GPU/CPU hours, data transfer, storage, and idle time per run |
+| Serving | GPU uptime, replicas, supporting CPU/memory, and model load/idle time |
+
+Set desired GPU capacity to zero while idle where operationally safe, define S3
+retention without deleting rollback artifacts prematurely, and use AWS budgets.
+The Terraform modules set S3 public-access blocks, SSE-KMS, versioning, and
+separate IRSA identities; confirm the key policies and access model in your
+account.
+
+## Failure injection and disaster recovery
+
+These are proposed validation scenarios, not tests already performed.
+
+| Failure | Expected behavior | Check |
+|---|---|---|
+| vLLM is unreachable | Gateway returns 502 and records an error | Gateway logs and Prometheus |
+| Oversized gateway body | HTTP 413 at configured body limit | Client status and absence of upstream request |
+| Missing bearer token | HTTP 401 on `/v1/*` and feedback when token is set | Client response |
+| Invalid drift configuration | Gateway startup fails with baseline validation error | Pod/process logs |
+| Evaluation below gate | Non-zero exit; promotion denied | `evaluation.json`, MLflow gate tag |
+| Run/test digest mismatch | Promotion refuses publication/alias | Error and unchanged registry alias |
+| S3 versioning disabled | Artifact publisher rejects target bucket | Promotion logs |
+| Canary exceeds thresholds | CronJob patches canary percent to zero | Job logs and InferenceService spec |
+| Prometheus unavailable | Rollback query fails, not treated as healthy | Failed CronJob |
+| GPU node unavailable | KFP/KServe pods remain unscheduled | Pod events and node capacity |
+| S3/IAM denied | DVC or model loading fails | Pod events, CloudTrail/IAM policy review |
+
+For recovery, retain immutable promoted artifacts and the preceding serving URI,
+restore MLflow metadata and object storage from independently configured backups,
+restore Terraform-managed infrastructure from reviewed state, and redeploy the
+last known-good URI. The repository does not define backup automation, RPO/RTO,
+retention, or a complete automatic model rollback.
+
+## Security and limitations
+
+- The gateway optionally uses a shared bearer token; if unset, it does not require
+  authentication for protected routes.
+- K8s gateway deployment references Kubernetes secrets. Use a secret manager and
+  encryption-at-rest controls; never commit secret values.
+- Gateway strips incoming Authorization and optionally injects `VLLM_API_TOKEN`.
+- Default body size is 1 MiB. Prompt/completion text is not logged by the gateway;
+  approximate prompt length and aggregate feedback counters are exposed.
+- Gateway container runs non-root, read-only root filesystem, no privilege
+  escalation, and drops Linux capabilities.
+- Terraform creates IRSA roles for DVC writer and model reader, and private,
+  versioned SSE-KMS buckets. Model reader policy is read-only.
+- The application has no built-in TLS termination, OIDC/user authorization,
+  tenant isolation, rate limiting, quotas, content filtering, prompt-injection
+  defense, or secrets rotation.
+- Feedback accepts potentially sensitive text and has no retention/deletion API.
+- Upstream vLLM may log prompts; review its logging and access policy separately.
+- PSI measures approximate prompt character-count drift, not semantic drift.
+- Compose MLflow uses local SQLite and MinIO; it is not a highly available server.
+- KServe, KFP, Argo CD, GPU device plugin, ingress, Prometheus Operator, and OTLP
+  collector installation are external and unvalidated by these files.
+- Review Qwen license, dataset license/terms, model safety, and company policy.
+
+## Troubleshooting
+
+| Symptom | Likely checks and action |
+|---|---|
+| CUDA unavailable | Check `python -c "import torch; print(torch.cuda.is_available(), torch.version.cuda)"`, driver, container GPU support, and matching PyTorch wheel. CUDA is not pinned in this repo. |
+| GPU out-of-memory | Reduce `--max-length`, batch size or sample size; inspect GPU memory. QLoRA uses 4-bit weights but still requires runtime/KV memory. |
+| Docker build failure | Confirm Docker daemon, repo root as build context, Dockerfile path, network/package registry, and Python dependency resolution. |
+| MLflow connection/artifact failure | Check `MLFLOW_TRACKING_URI`, Compose health, MinIO bucket init, `MLFLOW_S3_ENDPOINT_URL`, and process AWS credentials. |
+| DVC authentication/endpoint failure | Check `dvc remote list`, local endpoint override, MinIO health/bucket and AWS-compatible credentials. |
+| KFP run fails before start | Validate `KFP_ENDPOINT`, published image, pipeline package, thresholds, DVC/MLflow URLs, and service account. |
+| KFP pod pending | GPU count, node labels/device plugin, 4 CPU/24 GiB requests, namespace quota, image pull permissions. |
+| KServe not Ready | Validate KServe CRDs/runtime, immutable model URI, IRSA, S3/KMS access, GPU capacity, image compatibility, and model context settings. |
+| Kubernetes scheduling failure | Inspect `kubectl describe pod`, node allocatable resources, PVCs/taints, GPU plugin, and resource quotas. |
+| AWS access denied | Run `aws sts get-caller-identity`; verify profile, EKS access, Terraform IAM permissions, IRSA subject/role ARN, S3 bucket policy, and KMS encryption context. |
+| Gateway returns 401 | Provide correct `GATEWAY_API_TOKEN`; confirm secret key `api-token` and deployment rollout. |
+| Gateway returns 502 | Check `VLLM_BASE_URL`, predictor service, vLLM readiness, backend token, and network policy. |
+| PSI metric unavailable | Supply valid ascending bins and one-more counts; wait for 100 requests. It is prompt length, not semantic drift. |
+| No Grafana metrics | Check gateway `/metrics`, Prometheus target, `host.docker.internal` resolution, ServiceMonitor selection labels, and operator CRDs. |
+| Canary rollback fails | Inspect CronJob logs, Prometheus query/service, image, KServe CRD, and narrow Role/RoleBinding. |
+
+## FAQ
+
+**Does this README document a successful model run or deployment?**  
+No. It documents commands and expected verification signals; no successful model,
+benchmark, cloud, or cluster result is asserted.
+
+**Can I compare the base model and fine-tuned model with the provided evaluator?**  
+Not directly. The evaluator requires an adapter and does not implement a base-only
+or paired comparison mode.
+
+**Does `terraform apply` install KServe, KFP, Argo CD, or Prometheus?**  
+No. Terraform creates the infrastructure represented by its modules. Cluster
+add-ons are separate prerequisites.
+
+**Does the rollback CronJob restore the previous model artifact?**  
+No. It sets canary traffic to zero. Restoring an older immutable `storageUri`
+requires an explicit serving configuration change.
+
+**Are the AWS costs known?**  
+No. The repository has no verified estimate; actual cost depends on region, GPU
+SKU, capacity, network use, and retention.
+
+## Screenshots
+
+No screenshots are included because no environment evidence is provided. Add only
+captured and reviewed images; redact credentials, account/tenant identifiers,
+private bucket names, and customer data.
+
+| Surface | Placeholder |
+|---|---|
+| MLflow run | Screenshot placeholder — add verified, redacted capture |
+| Grafana dashboard | Screenshot placeholder — add verified, redacted capture |
+| KServe status | Screenshot placeholder — add verified, redacted capture |
+| Kubeflow run | Screenshot placeholder — add verified, redacted capture |
+
+## Validation and implementation status
+
+The commands in this README were checked against files and configuration present
+in the repository. **They were not executed as part of this documentation edit.**
+“Test-covered” means a corresponding test file exists; it does not claim that a
+test run passed in this session. CI is configured to run Ruff and pytest on
+Ubuntu/Python 3.11, but no live CI run is asserted here.
+
+### Validation categories
+
+- **Commands executed for this README:** none. No installation, model, container,
+  cloud, or cluster result is claimed.
+- **Existing unit-test coverage:** `tests/test_data.py`, `test_sft.py`,
+  `test_quality.py`, `test_drift.py`, `test_gateway.py`, `test_artifacts.py`,
+  `test_config.py`, and `test_pipeline.py` cover focused library behavior. Run
+  `pytest` to execute them in your environment.
+- **Not executed here:** Python/DVC installation, Docker Compose, dataset/model
+  downloads, LoRA/QLoRA training, evaluation/promotion against MLflow/S3, KFP or
+  Airflow runs, EKS provisioning, Helm/upstream add-on installs, KServe/vLLM
+  serving, monitoring, and rollback.
+- **Planned/not shipped:** base-model comparison mode, inference load-test suite,
+  cluster bootstrap/Helm releases, and backup/restore automation.
+
+| Capability | Repository status | Test/validation boundary |
+|---|---|---|
+| Data normalization and deterministic split | Implemented | Covered by `tests/test_data.py`; dataset download not run here |
+| Assistant-only SFT token masks | Implemented | Covered by `tests/test_sft.py`; no training run claimed |
+| LoRA training and MLflow logging | Implemented | No full model training test or observed MLflow run |
+| QLoRA | Implemented, CUDA-dependent | No CUDA/`bitsandbytes` end-to-end validation |
+| Evaluation and quality gates | Implemented | Metric/gate unit tests; no benchmark result |
+| Model registration and promotion | Implemented | Artifact-publication unit tests; no promotion-command test or live S3 publish |
+| Local Compose stack | Configuration present | No containers started/verified here |
+| KFP pipeline definition and launcher | Implemented | Local sequential pipeline has a unit test; KFP compile/submit and cluster execution not tested |
+| Airflow launcher DAG | Implemented | No Airflow deployment or DAG test |
+| Gateway health/auth/proxy/streaming | Implemented | Gateway unit tests; no external load/production test |
+| Prometheus/Grafana and DCGM resources | Configuration present | No live scrape/operator installation |
+| KServe/vLLM deployment | Manifests present | No live KServe/GPU deployment |
+| Canary rollback | Code and manifest present | No live Prometheus/Kubernetes rollback test |
+| Terraform EKS/S3/IRSA | Modules present | No apply/plan result or cost validation |
+| Helm install instructions for cluster add-ons | Not included | Select/version upstream dependencies separately |
+| Base-model comparison mode | Not implemented | Current evaluator requires an adapter |
+| Inference load-test suite | Not included | Use methodology above; report observed output |
+| Backup/restore automation | Not included | Define and test environment-specific DR |
+
+## Cleanup
+
+### Stop local services
+
+Stop containers while preserving named volumes:
+
+```text
+docker compose down
+```
+
+To remove local MinIO, MLflow, Prometheus, and Grafana data volumes as well:
+
+```text
+docker compose down --volumes
+```
+
+This second command is destructive to local state; use only when you intend to
+delete those datasets, artifacts, and monitoring history.
+
+### Destroy AWS resources
+
+Before destroying, review model/DVC bucket contents, MLflow backups, and Terraform
+state. S3 buckets use `force_destroy = false`; Terraform destroy will not empty
+them automatically and may fail until objects are handled under your retention
+policy. Do not remove the only copy of model artifacts or state.
+
+From `terraform/`, after reviewing the target account and plan:
+
+```text
+terraform plan -destroy -out=destroy.tfplan
+terraform show destroy.tfplan
+terraform apply destroy.tfplan
+```
+
+This deletes billable infrastructure if the plan is applied. Retain or securely
+remove local Terraform state and generated plans according to your organization's
+policy; they may contain sensitive infrastructure metadata.
+
+## Related documentation
+
+- [Deployment guide](documentation/deployment.md)
+- [Training and evaluation](documentation/training-evaluation.md)
+- [Cost considerations](documentation/costs.md)
+- [Troubleshooting](documentation/troubleshooting.md)
+- [Kubernetes resources](kubernetes/README.md)
+- [Terraform resources](terraform/README.md)
+- [CI/CD](ci-cd/README.md)
+
+Review model and dataset license terms before download, training, redistribution,
+or serving.
