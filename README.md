@@ -95,11 +95,9 @@ flowchart TD
 
 ## Repository and support boundaries
 
-The project requires Python `>=3.11,<3.12`. The Dockerfiles use Python 3.11.11.
-GitHub Actions is configured for Ubuntu and Python 3.11. The repository provides
-PowerShell examples for local Windows workflows, but does not state that Windows
-GPU/QLoRA execution has been validated. Linux is the container and CI path;
-macOS is not part of the CI matrix.
+This guide documents Linux commands only. The project requires Python
+`>=3.11,<3.12`; the Dockerfiles use Python 3.11.11 and GitHub Actions uses Ubuntu
+with Python 3.11.
 
 CUDA is **not pinned** in `pyproject.toml`, Dockerfiles, or a requirements file.
 Install a PyTorch 2.6.0 build compatible with the host's NVIDIA driver and CUDA
@@ -119,7 +117,7 @@ installation documentation for the versions selected for your cluster.
 |---|---|
 | Python | Python 3.11 only (`>=3.11,<3.12`). |
 | Git | Required to clone and to use DVC in a Git repository. |
-| Docker | Docker Engine/Desktop with Compose v2 (`docker compose`). Compose starts MinIO, MLflow, Prometheus, and Grafana; it does not start the gateway or vLLM. |
+| Docker | Docker Engine with Compose v2 (`docker compose`). Compose starts MinIO, MLflow, Prometheus, and Grafana; it does not start the gateway or vLLM. |
 | Storage/network | Local disk for model/data downloads and network access to Hugging Face when downloading the dataset/model. |
 | GPU (optional) | NVIDIA GPU + compatible driver/runtime for faster training and vLLM. QLoRA explicitly requires CUDA and `bitsandbytes`. |
 | CPU alternative | Data preparation, unit tests, gateway, and LoRA code can run on CPU. Model training/inference may be slow or memory constrained; no minimum CPU/RAM guarantee is published. QLoRA is not a CPU fallback. |
@@ -150,15 +148,6 @@ or cloud resources are downloaded/created by this step.
 
 ### Clone
 
-PowerShell:
-
-```powershell
-git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
-Set-Location MLOps-LLM-Lifecycle-Platform
-```
-
-Linux/macOS:
-
 ```bash
 git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
 cd MLOps-LLM-Lifecycle-Platform
@@ -167,17 +156,6 @@ cd MLOps-LLM-Lifecycle-Platform
 If you already have a checkout, run subsequent commands from its repository root.
 
 ### Create environment and install dependencies
-
-PowerShell:
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev,training,data]"
-```
-
-Linux/macOS:
 
 ```bash
 python3.11 -m venv .venv
@@ -189,19 +167,11 @@ python -m pip install -e ".[dev,training,data]"
 Optional extras are `qlora` and `orchestration`. Install QLoRA only in a compatible
 CUDA environment:
 
-```powershell
-python -m pip install -e ".[dev,training,data,qlora]"
-```
-
 ```bash
 python -m pip install -e ".[dev,training,data,qlora]"
 ```
 
 For Kubeflow compilation/submission, install the orchestration extra:
-
-```powershell
-python -m pip install -e ".[orchestration]"
-```
 
 ```bash
 python -m pip install -e ".[orchestration]"
@@ -209,21 +179,16 @@ python -m pip install -e ".[orchestration]"
 
 ### Validate the local Python setup
 
-```powershell
+```bash
 python --version
 python -c "import torch; print('torch', torch.__version__, 'cuda_available', torch.cuda.is_available(), 'compiled_cuda', torch.version.cuda)"
 pytest
 ruff check .
 ```
 
-Linux/macOS use the same commands after activating the virtual environment.
 `torch.cuda.is_available()` should be `True` only for an available compatible CUDA
 runtime; CPU-only installation is valid for CPU workflows. A passing test run is
 local unit evidence only, not a training or deployment result.
-
-**Common issue:** PowerShell may block activation. Use
-`.\.venv\Scripts\python.exe -m pip ...` and
-`.\.venv\Scripts\pytest.exe` without activation.
 
 ## Local infrastructure: MinIO and MLflow
 
@@ -237,17 +202,6 @@ MLflow is reachable at port 5000.
 The tracked `.env.example` contains local development defaults. Copy it once and
 change local passwords before exposing services beyond your machine. Never commit
 `.env` or use development credentials in AWS/production.
-
-PowerShell:
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Edit .env locally and do not commit it.
-docker compose up -d minio minio-init mlflow
-docker compose ps
-```
-
-Linux/macOS:
 
 ```bash
 test -f .env || cp .env.example .env
@@ -263,16 +217,6 @@ and MinIO for artifacts.
 **Verify:** MinIO health check is healthy; `minio-init` has completed with exit
 code 0; MLflow responds at `http://localhost:5000`; MinIO console is at
 `http://localhost:9001`. Use the username/password you set in `.env`.
-
-PowerShell:
-
-```powershell
-curl.exe -fsS http://localhost:9000/minio/health/live
-curl.exe -I http://localhost:5000
-docker compose ps
-```
-
-Linux/macOS:
 
 ```bash
 curl -fsS http://localhost:9000/minio/health/live
@@ -290,18 +234,6 @@ Compose reads `.env` for interpolation, but Python does not automatically load i
 The following commands load the local file into the active shell without printing
 its values.
 
-PowerShell:
-
-```powershell
-Get-Content .env | ForEach-Object {
-  if ($_ -match '^\s*([^#=]+)=(.*)$') {
-    [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-  }
-}
-```
-
-Linux/macOS Bash:
-
 ```bash
 set -a
 . ./.env
@@ -316,9 +248,7 @@ shell and its child processes.
 The committed `.dvc/config` points at `s3://mlops-data/dvc`. Configure the local
 MinIO endpoint in DVC's local config so the endpoint is not committed.
 
-PowerShell and Linux/macOS:
-
-```text
+```bash
 dvc remote modify --local storage endpointurl http://localhost:9000
 dvc remote list
 ```
@@ -333,18 +263,6 @@ splits, and optionally store them with DVC.
 **Prerequisites:** installed `.[data]` extra, Hugging Face network access, local
 MinIO running, and environment variables loaded if pushing to MinIO.  
 **Expected signal:** non-empty train/validation/test files and `dataset-info.json`.
-
-```powershell
-python -m ml_platform.data `
-  --dataset HuggingFaceH4/ultrachat_200k `
-  --split train_sft `
-  --max-samples 2000 `
-  --seed 42
-
-python -c "from pathlib import Path; from ml_platform.data import validate_jsonl; [print(f'{p}: {validate_jsonl(p)} records') for p in (Path(r'data\processed\train.jsonl'), Path(r'data\processed\validation.jsonl'), Path(r'data\processed\test.jsonl'))]"
-```
-
-Linux/macOS:
 
 ```bash
 python -m ml_platform.data \
@@ -364,7 +282,7 @@ dataset's license and terms before use.
 
 Version data:
 
-```text
+```bash
 dvc add data/processed
 dvc push
 dvc status
@@ -398,19 +316,6 @@ training and evaluation commands.
 
 ### LoRA training
 
-PowerShell:
-
-```powershell
-python -m ml_platform.training `
-  --base-model Qwen/Qwen2.5-1.5B-Instruct `
-  --train data\processed\train.jsonl `
-  --validation data\processed\validation.jsonl `
-  --dvc-pointer data\processed.dvc `
-  --output-dir artifacts\qwen-lora
-```
-
-Linux/macOS:
-
 ```bash
 python -m ml_platform.training \
   --base-model Qwen/Qwen2.5-1.5B-Instruct \
@@ -429,19 +334,19 @@ LoRA can use CPU code paths, but this model may train slowly or exceed available
 memory. With a visible CUDA GPU, standard LoRA moves the model to CUDA. QLoRA is
 explicitly rejected without CUDA and the optional `bitsandbytes` dependency:
 
-```powershell
+```bash
 python -m pip install -e ".[dev,training,data,qlora]"
-python -m ml_platform.training `
-  --base-model Qwen/Qwen2.5-1.5B-Instruct `
-  --train data\processed\train.jsonl `
-  --validation data\processed\validation.jsonl `
-  --output-dir artifacts\qwen-qlora `
+python -m ml_platform.training \
+  --base-model Qwen/Qwen2.5-1.5B-Instruct \
+  --train data/processed/train.jsonl \
+  --validation data/processed/validation.jsonl \
+  --output-dir artifacts/qwen-qlora \
   --qlora
 ```
 
-The QLoRA command should be run only in a supported CUDA environment. This
-repository does not pin a CUDA toolkit or a CUDA-specific PyTorch wheel index.
-Confirm `torch.cuda.is_available()` and `torch.version.cuda` before training.
+Run QLoRA only in a supported CUDA environment. This repository does not pin a
+CUDA toolkit or a CUDA-specific PyTorch wheel index. Confirm
+`torch.cuda.is_available()` and `torch.version.cuda` before training.
 
 **Expected artifacts:** the output directory contains `adapter/`, `merged/`, and
 `run-info.json`; MLflow logs run parameters/metrics/artifacts and registers the
@@ -464,26 +369,6 @@ approved threshold for the selected task.
 Set thresholds based on task-specific validation and acceptance policy. Example
 syntax below uses an explicit value only to demonstrate configuration; it is not
 a recommended threshold and is not an observed score.
-
-PowerShell:
-
-```powershell
-$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
-# Optional second gate:
-# $env:EVAL_MIN_EXACT_MATCH = "<approved-value-between-0-and-1>"
-$runInfo = Get-Content artifacts\qwen-lora\run-info.json -Raw | ConvertFrom-Json
-
-# If training pinned a base-model revision, pass the same revision to evaluation.
-python -m ml_platform.evaluation `
-  --base-model Qwen/Qwen2.5-1.5B-Instruct `
-  --adapter artifacts\qwen-lora\adapter `
-  --test data\processed\test.jsonl `
-  --output artifacts\evaluation.json `
-  --run-id $runInfo.run_id
-if ($LASTEXITCODE -ne 0) { throw "Evaluation failed or a quality gate did not pass." }
-```
-
-Linux/macOS:
 
 ```bash
 export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
@@ -521,18 +406,6 @@ Promotion is a separate operation and requires the evaluation report to correspo
 to the registered run/version. Local MinIO bucket versioning is initialized by
 Compose; promotion rejects a bucket without versioning.
 
-PowerShell:
-
-```powershell
-python -m ml_platform.promote `
-  --model-name $runInfo.model_name `
-  --run-id $runInfo.run_id `
-  --evaluation-json artifacts\evaluation.json `
-  --s3-prefix s3://mlops-models/approved
-```
-
-Linux/macOS:
-
 ```bash
 MODEL_NAME="$(python -c 'import json; print(json.load(open("artifacts/qwen-lora/run-info.json"))["model_name"])')"
 python -m ml_platform.promote \
@@ -555,23 +428,6 @@ The local orchestrator in `src/ml_platform/pipeline.py` runs data preparation,
 optional DVC versioning, training, and optional evaluation in order. It does not
 deploy or promote. Use this instead of running the separate data/training/
 evaluation commands when you want a single local invocation.
-
-PowerShell:
-
-```powershell
-$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
-python -m ml_platform.pipeline `
-  --max-samples 2000 `
-  --dvc-remote-url s3://mlops-data/dvc `
-  --base-model Qwen/Qwen2.5-1.5B-Instruct `
-  --output-dir artifacts\qwen-lora `
-  --training-mode lora `
-  --version-data `
-  --evaluate-after-training `
-  --require-mlflow
-```
-
-Linux/macOS:
 
 ```bash
 export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
@@ -614,32 +470,16 @@ Build and publish the root image from the repository root. Replace the image
 placeholder with a registry path/tag you control; authenticate interactively and
 never place registry tokens in README commands.
 
-```powershell
-$env:MLOPS_PIPELINE_IMAGE = "ghcr.io/<owner>/<repository>:<tag>"
-docker build -t $env:MLOPS_PIPELINE_IMAGE -f Dockerfile .
+```bash
+export MLOPS_PIPELINE_IMAGE="ghcr.io/<owner>/<repository>:<tag>"
+docker build -t "$MLOPS_PIPELINE_IMAGE" -f Dockerfile .
 docker login ghcr.io -u "<registry-user>"
-docker push $env:MLOPS_PIPELINE_IMAGE
+docker push "$MLOPS_PIPELINE_IMAGE"
 ```
 
 In the environment that can reach KFP, configure variables, then compile and
 submit. The launcher checks required values and uploads/creates a run from the
 generated package using `create_run_from_pipeline_package`.
-
-PowerShell:
-
-```powershell
-$env:MLOPS_PIPELINE_IMAGE = "ghcr.io/<owner>/<repository>:<tag>"
-$env:KFP_ENDPOINT = "https://<reachable-kfp-endpoint>"
-$env:MLFLOW_TRACKING_URI = "https://<reachable-mlflow-endpoint>"
-$env:DVC_REMOTE_URL = "s3://<dvc-bucket>/dvc"
-$env:EVAL_MIN_TOKEN_F1 = "<approved-value-between-0-and-1>"
-$env:TRAINING_MODE = "lora"
-$env:GPU_COUNT = "1"
-python kubeflow\pipeline.py
-python airflow\launch_kfp.py
-```
-
-Linux/macOS:
 
 ```bash
 export MLOPS_PIPELINE_IMAGE="ghcr.io/<owner>/<repository>:<tag>"
@@ -726,13 +566,13 @@ secret, and model URI placeholders that must be replaced or provisioned.
 **Prerequisites:** merged model from training, Docker with NVIDIA GPU support for
 the example command, vLLM image access, and installed Python package.
 
-Start vLLM in one terminal (PowerShell):
+Start vLLM in one terminal:
 
-```powershell
-$modelPath = (Resolve-Path .\artifacts\qwen-lora\merged).Path
-docker run --rm --gpus all -p 8000:8000 `
-  --mount "type=bind,source=$modelPath,target=/mnt/models,readonly" `
-  vllm/vllm-openai:v0.8.5 `
+```bash
+MODEL_PATH="$(realpath artifacts/qwen-lora/merged)"
+docker run --rm --gpus all -p 8000:8000 \
+  --mount "type=bind,source=${MODEL_PATH},target=/mnt/models,readonly" \
+  vllm/vllm-openai:v0.8.5 \
   --model /mnt/models --served-model-name qwen-instruct
 ```
 
@@ -741,17 +581,9 @@ The repository does not document a validated CPU vLLM image command.
 
 Start the gateway in another terminal:
 
-```powershell
-$env:VLLM_BASE_URL = "http://localhost:8000"
-# Set a local-only token securely if you want to enforce authentication:
-$env:GATEWAY_API_TOKEN = "<local-development-token>"
-python -m uvicorn ml_platform.gateway:app --host 127.0.0.1 --port 8080
-```
-
-Linux/macOS:
-
 ```bash
 export VLLM_BASE_URL="http://localhost:8000"
+# Set a local-only token securely if you want to enforce authentication:
 export GATEWAY_API_TOKEN="<local-development-token>"
 python -m uvicorn ml_platform.gateway:app --host 127.0.0.1 --port 8080
 ```
@@ -765,22 +597,6 @@ the application. Do not expose that configuration outside a trusted local test.
 The gateway proxies `GET /v1/models` and `POST /v1/chat/completions` to the
 configured vLLM base URL. The gateway's health response is
 `{"status":"ok"}`. Model/chat response contents depend on the running model.
-
-PowerShell (use `curl.exe`, not the PowerShell alias):
-
-```powershell
-curl.exe -i http://127.0.0.1:8080/health
-curl.exe -i -H "Authorization: Bearer $env:GATEWAY_API_TOKEN" `
-  http://127.0.0.1:8080/v1/models
-
-$body = '{"model":"qwen-instruct","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
-curl.exe -i -X POST http://127.0.0.1:8080/v1/chat/completions `
-  -H "Authorization: Bearer $env:GATEWAY_API_TOKEN" `
-  -H "Content-Type: application/json" `
-  --data-binary $body
-```
-
-Linux/macOS:
 
 ```bash
 curl -i http://127.0.0.1:8080/health
@@ -861,12 +677,12 @@ as sensitive.
 
 From the repository root:
 
-```text
+```bash
 docker build -t <registry>/<owner>/<repository>:<tag>-gateway -f serving/Dockerfile .
 ```
 
-PowerShell and Linux/macOS use the same Docker command. The image installs the
-base project dependencies and runs Uvicorn as a non-root user on port 8080.
+The image installs the base project dependencies and runs Uvicorn as a non-root
+user on port 8080.
 The root `Dockerfile` instead includes training, orchestration, and data extras
 and is used by pipeline/rollback manifests. CI is configured to publish both
 images only on tag pushes; no CI result is asserted here.
@@ -885,7 +701,7 @@ repository.
 3. Ensure namespace `ml-serving` and KServe CRDs exist.
 4. Apply the Kustomize resources:
 
-```text
+```bash
 kubectl apply -k kubernetes/serving
 kubectl get inferenceservice qwen-instruct -n ml-serving
 kubectl get pods,services -n ml-serving
@@ -910,7 +726,7 @@ correct. It does not restore an old artifact URI by itself.
 The repository does not include an Ingress, LoadBalancer, DNS, or TLS manifest.
 For a temporary, local test, forward the gateway Service (after gateway deployment):
 
-```text
+```bash
 kubectl port-forward -n ml-serving svc/inference-telemetry-gateway 8080:8080
 ```
 
@@ -926,7 +742,7 @@ authentication, and network policy according to the cluster's chosen setup.
 **Purpose:** inspect gateway metrics locally.  
 **Prerequisites:** Compose stack and gateway running on host port 8080.
 
-```text
+```bash
 docker compose up -d prometheus grafana
 docker compose ps
 ```
@@ -952,7 +768,7 @@ Helm installation instructions.
 After installing a compatible operator, creating the `monitoring` namespace, and
 verifying GPU nodes/device access:
 
-```text
+```bash
 kubectl apply -f kubernetes/monitoring/dcgm-exporter.yaml
 kubectl apply -f kubernetes/monitoring/servicemonitors.yaml
 kubectl get pods,services -n monitoring
@@ -963,12 +779,11 @@ The DCGM manifest exports GPU telemetry on port 9400. Its presence does not prov
 GPU telemetry is being scraped; verify Prometheus targets and query available
 DCGM metrics in the chosen monitoring stack. For a direct exporter inspection:
 
-```text
+```bash
 kubectl port-forward -n monitoring svc/dcgm-exporter 9400:9400
 ```
 
-In another terminal, run `curl.exe http://127.0.0.1:9400/metrics` in PowerShell
-or `curl http://127.0.0.1:9400/metrics` on Linux/macOS.
+In another terminal, run `curl http://127.0.0.1:9400/metrics`.
 Confirm the output contains GPU metrics from the deployed exporter version, then
 query those observed metric names in Prometheus. No Grafana GPU dashboard is
 provided.
@@ -978,14 +793,6 @@ provided.
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the HTTP OTLP endpoint of an externally
 available collector. The gateway only adds its batch span processor when this
 setting is non-empty. No collector is included in Compose or Kubernetes manifests.
-
-PowerShell:
-
-```powershell
-$env:OTEL_EXPORTER_OTLP_ENDPOINT = "http://<reachable-otlp-collector>:4318"
-```
-
-Linux/macOS:
 
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://<reachable-otlp-collector>:4318"
@@ -1011,9 +818,9 @@ boundaries and `DRIFT_REFERENCE_COUNTS` to one non-negative count per bin plus
 one, with a non-zero total. Example shapes (replace with observed training
 baseline values):
 
-```text
-DRIFT_REFERENCE_BINS=<comma-separated-ascending-boundaries>
-DRIFT_REFERENCE_COUNTS=<comma-separated-counts-one-longer-than-bins>
+```bash
+export DRIFT_REFERENCE_BINS="<comma-separated-ascending-boundaries>"
+export DRIFT_REFERENCE_COUNTS="<comma-separated-counts-one-longer-than-bins>"
 ```
 
 The gateway computes PSI after at least 100 observed requests. This measures a
@@ -1041,25 +848,10 @@ region with three available AZs, and permission to create the planned resources.
 Configure a named AWS CLI profile interactively. Do not paste credentials into
 the README, shell command, or Terraform variables:
 
-```text
+```bash
 aws configure --profile mlops-dev
 aws sts get-caller-identity --profile mlops-dev
 ```
-
-PowerShell:
-
-```powershell
-$env:AWS_PROFILE = "mlops-dev"
-Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
-Set-Location terraform
-terraform init
-terraform fmt -check -recursive
-terraform validate
-terraform plan -out=dev.tfplan
-terraform show dev.tfplan
-```
-
-Linux/macOS:
 
 ```bash
 export AWS_PROFILE=mlops-dev
@@ -1107,26 +899,12 @@ component before expecting `nvidia.com/gpu` scheduling.
 
 After reviewing the plan and confirming its account/region:
 
-```text
+```bash
 terraform apply dev.tfplan
 terraform output
 ```
 
 Capture outputs without committing them:
-
-```powershell
-$cluster = terraform output -raw cluster_name
-$dvcBucket = terraform output -raw dvc_bucket_name
-$modelBucket = terraform output -raw model_bucket_name
-$dvcRole = terraform output -raw dvc_writer_role_arn
-$modelRole = terraform output -raw model_reader_role_arn
-$region = "us-west-2"
-aws eks update-kubeconfig --region $region --name $cluster
-kubectl get nodes
-Set-Location ..
-```
-
-Linux/macOS:
 
 ```bash
 cluster="$(terraform output -raw cluster_name)"
@@ -1169,10 +947,10 @@ Before applying:
 
 Create namespaces and apply the DVC service account:
 
-```powershell
+```bash
 kubectl create namespace kubeflow --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f kubernetes\kubeflow\pipeline-serviceaccount.yaml
-kubectl apply -k kubernetes\serving
+kubectl apply -f kubernetes/kubeflow/pipeline-serviceaccount.yaml
+kubectl apply -k kubernetes/serving
 ```
 
 `kubectl apply -k kubernetes/serving` includes `ml-serving`, model reader identity,
@@ -1184,17 +962,6 @@ Create the gateway secret from a token file exported by your approved secret
 manager. The following prompts for the file path; it does not print the token.
 Then apply the gateway resources.
 
-PowerShell:
-
-```powershell
-$secretFile = Read-Host "Path to protected token file"
-kubectl create secret generic inference-gateway-auth -n ml-serving --from-file="api-token=$secretFile"
-kubectl apply -f kubernetes/monitoring/gateway-deployment.yaml
-kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
-```
-
-Linux/macOS:
-
 ```bash
 read -r -p "Path to protected token file: " secret_file
 kubectl create secret generic inference-gateway-auth -n ml-serving --from-file="api-token=$secret_file"
@@ -1205,7 +972,7 @@ kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
 The backend token secret is optional in the manifest; create
 `inference-backend-auth` only if you configure the backend token. Verify deployment:
 
-```text
+```bash
 kubectl get inferenceservice,pods,services -n ml-serving
 kubectl describe inferenceservice qwen-instruct -n ml-serving
 ```
@@ -1216,7 +983,7 @@ Argo CD itself is an external prerequisite. After installing it, replace
 `REPLACE_ORG/REPLACE_REPO` in `kubernetes/argocd/application.yaml`, commit/push
 the serving configuration, then apply:
 
-```text
+```bash
 kubectl apply -f kubernetes/argocd/application.yaml
 kubectl get application qwen-inference -n argocd
 ```
@@ -1231,7 +998,7 @@ After installing a Prometheus Operator compatible with `ServiceMonitor` and
 `PrometheusRule`, check/update the Prometheus URL in the rollback manifest and
 replace its image placeholder. Then:
 
-```text
+```bash
 kubectl apply -f kubernetes/monitoring/servicemonitors.yaml
 kubectl apply -f kubernetes/monitoring/dcgm-exporter.yaml
 kubectl apply -f kubernetes/monitoring/canary-rollback.yaml
@@ -1249,7 +1016,7 @@ failed check, not an assumed healthy canary.
 The repo has no ingress/load-balancer or TLS resource. Start a temporary
 port-forward after the gateway Service is ready:
 
-```text
+```bash
 kubectl port-forward -n ml-serving svc/inference-telemetry-gateway 8080:8080
 ```
 
@@ -1482,13 +1249,13 @@ Ubuntu/Python 3.11, but no live CI run is asserted here.
 
 Stop containers while preserving named volumes:
 
-```text
+```bash
 docker compose down
 ```
 
 To remove local MinIO, MLflow, Prometheus, and Grafana data volumes as well:
 
-```text
+```bash
 docker compose down --volumes
 ```
 
@@ -1504,7 +1271,7 @@ policy. Do not remove the only copy of model artifacts or state.
 
 From `terraform/`, after reviewing the target account and plan:
 
-```text
+```bash
 terraform plan -destroy -out=destroy.tfplan
 terraform show destroy.tfplan
 terraform apply destroy.tfplan
