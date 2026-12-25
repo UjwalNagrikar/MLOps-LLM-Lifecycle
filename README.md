@@ -13,6 +13,7 @@ artifacts, publishing approved artifacts, and serving them through KServe and vL
 
 ## Table of contents
 
+- [Run on AWS EC2: step by step](#run-on-aws-ec2-step-by-step)
 - [Architecture](#architecture)
 - [Repository and support boundaries](#repository-and-support-boundaries)
 - [Prerequisites](#prerequisites)
@@ -25,7 +26,6 @@ artifacts, publishing approved artifacts, and serving them through KServe and vL
 - [Serving](#serving)
 - [Monitoring](#monitoring)
 - [AWS EKS deployment](#aws-eks-deployment)
-- [EC2 build host to Docker Hub, EKS, and Argo CD](#ec2-build-host-to-docker-hub-eks-and-argo-cd)
 - [Benchmark methodology and result templates](#benchmark-methodology-and-result-templates)
 - [GPU resources and cost](#gpu-resources-and-cost)
 - [Failure injection and disaster recovery](#failure-injection-and-disaster-recovery)
@@ -36,6 +36,331 @@ artifacts, publishing approved artifacts, and serving them through KServe and vL
 - [Validation and implementation status](#validation-and-implementation-status)
 - [Cleanup](#cleanup)
 - [Related documentation](#related-documentation)
+
+## Run on AWS EC2: step by step
+
+```text
+EC2 build host ──> Docker Hub ──> EKS (KServe + vLLM + gateway) <── Argo CD <── GitHub
+GPU EC2 ──> train, evaluate, promote ──> S3 model bucket ──> EKS
+```
+
+> These steps were written from the code and manifests in this repository. They
+> have not been run end to end on AWS. EKS, the NAT gateway and GPU instances
+> cost money while they exist, so finish with [Step 12](#step-12-delete-everything).
+
+Replace every value in `<angle brackets>`.
+
+### Step 1. Launch the EC2 build host
+
+| Setting | Value |
+| --- | --- |
+| AMI | Ubuntu Server 24.04 LTS |
+| Type | `t3.large` |
+| Disk | 100 GB gp3 (the training image is large) |
+| Security group | SSH (22) from your IP only |
+| IAM role | Permissions for Terraform (VPC, EKS, IAM, S3) and EKS access |
+
+```bash
+ssh -i <key.pem> ubuntu@<ec2-public-ip>
+
+sudo apt-get update
+sudo apt-get install -y git docker.io docker-compose-v2
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER" && newgrp docker
+
+sudo snap install aws-cli --classic
+sudo snap install kubectl --classic --channel=1.34/stable
+sudo snap install terraform --classic
+sudo snap install helm --classic
+
+aws sts get-caller-identity
+```
+
+### Step 2. Clone the repository
+
+Fork the repository first. Argo CD deploys from your fork, and you will push to it.
+
+```bash
+git clone https://github.com/<your-github-user>/MLOps-LLM-Lifecycle.git
+cd MLOps-LLM-Lifecycle
+```
+
+### Step 3. Run the project on EC2
+
+Run the tests inside a Python 3.11 container. Ubuntu 24.04 ships Python 3.12,
+which this project does not support.
+
+```bash
+docker run --rm -v "$PWD":/src:ro python:3.11.11-slim sh -c \
+  "cp -r /src /tmp/app && cd /tmp/app && pip install -q -e '.[dev]' && ruff check . && pytest"
+```
+
+Start MinIO, MLflow, Prometheus and Grafana:
+
+```bash
+cp .env.example .env
+nano .env        # change the default passwords
+docker compose up -d
+docker compose ps
+```
+
+Do not open these ports in the security group. Use an SSH tunnel from your laptop:
+
+```bash
+ssh -i <key.pem> -L 5000:localhost:5000 -L 9001:localhost:9001 \
+  -L 9090:localhost:9090 -L 3000:localhost:3000 ubuntu@<ec2-public-ip>
+```
+
+Then open MLflow on `:5000`, MinIO on `:9001`, Prometheus on `:9090` and Grafana on `:3000`.
+
+### Step 4. Build the Docker images
+
+Both images go to one Docker Hub repository, `ujwalnagrikar/mlops-llm-lifecycle`,
+with a different tag for each. Run these from the project root.
+
+```bash
+export PIPELINE_IMAGE="ujwalnagrikar/mlops-llm-lifecycle:my-ml-image-1"  # training and pipeline
+export GATEWAY_IMAGE="ujwalnagrikar/mlops-llm-lifecycle:my-ml-image-2"   # inference gateway
+
+docker build -f Dockerfile -t "$PIPELINE_IMAGE" .
+docker build -f serving/Dockerfile -t "$GATEWAY_IMAGE" .
+docker images ujwalnagrikar/mlops-llm-lifecycle
+```
+
+Smoke-test the gateway (port 8080):
+
+```bash
+docker run -d --rm --name gw -p 127.0.0.1:8080:8080 "$GATEWAY_IMAGE"
+sleep 5 && curl http://127.0.0.1:8080/health
+docker stop gw
+```
+
+### Step 5. Push to Docker Hub
+
+Keep the `ujwalnagrikar/mlops-llm-lifecycle` repository **public**. A private
+repository also needs `imagePullSecrets`, which these manifests do not include.
+
+```bash
+docker login -u ujwalnagrikar    # paste a Docker Hub access token as the password
+docker push "$PIPELINE_IMAGE"
+docker push "$GATEWAY_IMAGE"
+```
+
+When the code changes, use new tags such as `my-ml-image-1-v2`.
+
+### Step 6. Create the EKS cluster
+
+```bash
+cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+nano terraform/terraform.tfvars
+```
+
+Set your region, `cpu_instance_types = ["m7i.2xlarge"]`, and a GPU group for serving
+(check your EC2 G-instance quota first):
+
+```hcl
+gpu_node_groups = {
+  gpu = {
+    instance_types = ["g5.2xlarge"]
+    min_size       = 0
+    max_size       = 1
+    desired_size   = 1
+  }
+}
+```
+
+```bash
+terraform -chdir=terraform init
+terraform -chdir=terraform plan -out=dev.tfplan
+terraform -chdir=terraform apply dev.tfplan
+```
+
+The Terraform code does not grant the creator access to the cluster, so add it.
+`<ec2-role-name>` is the IAM role attached to this EC2 instance.
+
+```bash
+export AWS_REGION="<your-region>"
+export CLUSTER="$(terraform -chdir=terraform output -raw cluster_name)"
+export ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+export ADMIN_ARN="arn:aws:iam::${ACCOUNT_ID}:role/<ec2-role-name>"
+
+aws eks create-access-entry --region "$AWS_REGION" --cluster-name "$CLUSTER" \
+  --principal-arn "$ADMIN_ARN"
+aws eks associate-access-policy --region "$AWS_REGION" --cluster-name "$CLUSTER" \
+  --principal-arn "$ADMIN_ARN" --access-scope type=cluster \
+  --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+
+aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER"
+kubectl get nodes
+```
+
+### Step 7. Install the cluster add-ons
+
+Check each project's compatibility notes for your EKS version before installing.
+
+```bash
+# NVIDIA device plugin (lets pods request GPUs)
+helm repo add nvdp https://nvidia.github.io/k8s-device-plugin && helm repo update
+helm install nvdp nvdp/nvidia-device-plugin -n nvidia-device-plugin --create-namespace
+
+# cert-manager (required by KServe)
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  -n cert-manager --create-namespace --set crds.enabled=true --wait
+
+# KServe without Knative
+helm install kserve-crd oci://ghcr.io/kserve/charts/kserve-crd \
+  --version v0.21.0 -n kserve --create-namespace
+helm install kserve oci://ghcr.io/kserve/charts/kserve-resources \
+  --version v0.21.0 -n kserve --wait \
+  --set kserve.controller.deploymentMode=Standard \
+  --set kserve.controller.gateway.disableIngressCreation=true
+
+# Argo CD
+kubectl create namespace argocd
+kubectl apply -n argocd --server-side --force-conflicts \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+```
+
+### Step 8. Train, evaluate and promote the model
+
+The serving manifests need a real model in S3. The simplest route is a temporary
+GPU instance.
+
+1. Launch a `g5.xlarge` with an AWS Deep Learning Base GPU AMI (Ubuntu) and
+   150 GB disk. Its IAM role needs read, write and `s3:GetBucketVersioning`
+   access to the model bucket.
+2. Get the bucket name on the build host:
+   `terraform -chdir=terraform output -raw model_bucket_name`
+3. On the GPU instance, clone your fork, then run:
+
+```bash
+cp .env.example .env && nano .env
+docker compose up -d minio minio-init mlflow
+
+export PIPELINE_IMAGE="ujwalnagrikar/mlops-llm-lifecycle:my-ml-image-1"
+export MODEL_BUCKET="<model-bucket-name>"
+
+docker run --gpus all --network host --shm-size=8g --name train \
+  -e MLFLOW_TRACKING_URI=http://localhost:5000 \
+  -e EVAL_MIN_TOKEN_F1="<your-threshold-between-0-and-1>" \
+  -e MODEL_BUCKET="$MODEL_BUCKET" \
+  "$PIPELINE_IMAGE" bash -c '
+    set -e
+    python -m ml_platform.pipeline --training-mode lora \
+      --require-mlflow --evaluate-after-training
+    RUN_ID=$(python -c "import json; print(json.load(open(\"artifacts/qwen-lora/run-info.json\"))[\"run_id\"])")
+    python -m ml_platform.promote \
+      --model-name qwen2.5-1.5b-instruct-lora \
+      --run-id "$RUN_ID" \
+      --evaluation-json artifacts/qwen-lora/evaluation.json \
+      --s3-prefix "s3://$MODEL_BUCKET/qwen"'
+```
+
+The last log line shows the **serving URI** (`s3://...`). Copy it, then stop or
+terminate the GPU instance. MLflow history lives on that instance, so terminating
+it deletes the history. If the run fails the quality gate, nothing is promoted.
+
+### Step 9. Deploy to Kubernetes
+
+Back on the build host, in the shell from Steps 4 and 6, put your values into the manifests:
+
+```bash
+export MODEL_URI="<serving-uri-from-step-8>"
+export REPO_URL="https://github.com/<your-github-user>/MLOps-LLM-Lifecycle.git"
+export MODEL_ROLE_ARN="$(terraform -chdir=terraform output -raw model_reader_role_arn)"
+
+sed -i "s|s3://REPLACE_WITH_APPROVED_MODEL_BUCKET/qwen/REPLACE_WITH_IMMUTABLE_VERSION/|${MODEL_URI}|" \
+  kubernetes/serving/kustomization.yaml
+sed -i "s|arn:aws:iam::REPLACE_WITH_ACCOUNT_ID:role/REPLACE_WITH_MODEL_READER_ROLE|${MODEL_ROLE_ARN}|" \
+  kubernetes/serving/model-reader-serviceaccount.yaml
+sed -i "s|https://github.com/REPLACE_ORG/REPLACE_REPO.git|${REPO_URL}|" \
+  kubernetes/argocd/application.yaml
+sed -i "s|ghcr.io/example-org/enterprise-mlops-platform:0.1.0-gateway|${GATEWAY_IMAGE}|" \
+  kubernetes/monitoring/gateway-deployment.yaml
+
+git diff kubernetes
+git add kubernetes
+git commit -m "Configure EKS deployment"
+git push origin main     # use a GitHub token when asked for a password
+```
+
+### Step 10. Deploy with Argo CD (CD)
+
+```bash
+kubectl apply -f kubernetes/argocd/application.yaml
+kubectl get application qwen-inference -n argocd
+
+# Admin password for the UI (user: admin)
+kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath="{.data.password}" | base64 -d; echo
+
+kubectl port-forward -n argocd svc/argocd-server 8443:443
+```
+
+From your laptop, run `ssh -i <key.pem> -L 8443:localhost:8443 ubuntu@<ec2-public-ip>`
+and open `https://localhost:8443`. The app should become **Synced** and **Healthy**.
+
+Argo CD manages only `kubernetes/serving`. Deploy the gateway separately:
+
+```bash
+export API_TOKEN="$(openssl rand -hex 32)"
+kubectl create secret generic inference-gateway-auth -n ml-serving \
+  --from-literal=api-token="$API_TOKEN"
+kubectl apply -f kubernetes/monitoring/gateway-deployment.yaml
+kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
+```
+
+Check the model service's port:
+
+```bash
+kubectl get svc -n ml-serving qwen-instruct-predictor
+```
+
+If it is not `8080`, change `VLLM_BASE_URL` in `gateway-deployment.yaml` to match
+and apply the file again.
+
+To release a new model, change `model-storage-uri` in
+`kubernetes/serving/kustomization.yaml`, commit and push. Argo CD applies it. To
+roll back, revert that commit. The manifest's `canaryTrafficPercent` needs
+KServe's Knative mode, so do not rely on canary releases with this setup.
+
+### Step 11. Test the deployment
+
+```bash
+kubectl get inferenceservice,pods,svc -n ml-serving
+kubectl port-forward -n ml-serving svc/inference-telemetry-gateway 8080:8080 &
+sleep 3
+
+curl http://127.0.0.1:8080/health
+curl -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"model":"qwen-instruct","messages":[{"role":"user","content":"Say hello."}]}'
+```
+
+| Problem | Check |
+| --- | --- |
+| Pod is `Pending` | `kubectl describe pod <pod> -n ml-serving`: GPU node, device plugin, capacity |
+| Model download fails | Model URI and the role ARN on `qwen-model-reader` |
+| `ImagePullBackOff` | Image name, tag, and that the Docker Hub repository is public |
+| Gateway returns 502 | vLLM pod is ready and `VLLM_BASE_URL` has the right port |
+| `kubectl` is unauthorized | Access entry from Step 6 |
+| MinIO stays unhealthy | Change its Compose healthcheck to `["CMD", "mc", "ready", "local"]` |
+
+Monitoring and Kubeflow Pipelines are optional; see [Monitoring](#monitoring) and
+[Kubeflow Pipelines and Airflow](#kubeflow-pipelines-and-airflow). Kubeflow also
+needs the Amazon EBS CSI driver and a default StorageClass for its databases.
+
+### Step 12. Delete everything
+
+```bash
+kubectl delete -f kubernetes/argocd/application.yaml
+kubectl delete inferenceservice qwen-instruct -n ml-serving
+terraform -chdir=terraform destroy
+```
+
+Versioned S3 buckets must be emptied, including old versions, before they can be
+deleted. Then terminate both EC2 instances and check the console for leftover
+volumes and load balancers.
 
 ## Architecture
 
@@ -150,8 +475,8 @@ or cloud resources are downloaded/created by this step.
 ### Clone
 
 ```bash
-git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
-cd MLOps-LLM-Lifecycle-Platform
+git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle.git
+cd MLOps-LLM-Lifecycle
 ```
 
 If you already have a checkout, run subsequent commands from its repository root.
@@ -159,7 +484,9 @@ If you already have a checkout, run subsequent commands from its repository root
 ### Create environment and install dependencies
 
 ```bash
-python3.11 -m venv .venv
+# Ubuntu 24.04 has no python3.11 package, so install it with uv
+sudo snap install astral-uv --classic
+uv venv --seed --python 3.11 .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev,training,data]"
@@ -520,7 +847,9 @@ Airflow recommends installing with its version/Python-specific constraints file;
 the example below is for Python 3.11 and is external to this repository:
 
 ```bash
-python3.11 -m venv .airflow-venv
+# Ubuntu 24.04 has no python3.11 package, so install it with uv
+sudo snap install astral-uv --classic
+uv venv --seed --python 3.11 .airflow-venv
 source .airflow-venv/bin/activate
 python -m pip install -r airflow/requirements.txt \
   --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt
@@ -840,272 +1169,6 @@ the strings. Protect the endpoint and treat submitted references as sensitive.
 > Terraform creates billable AWS resources. Review region support, quotas, the
 > generated plan, and current AWS pricing before applying. Kubernetes add-ons
 > must be installed separately. No end-to-end EKS deployment is claimed.
-
-### EC2 build host to Docker Hub, EKS, and Argo CD
-
-This is the recommended AWS workflow: use an Ubuntu EC2 instance as the
-**operator/build host**, Docker Hub as the image registry, and EKS as the
-Kubernetes cluster. The EC2 instance is not the Kubernetes cluster and does not
-run the model-serving GPU workload. Do not expose Docker, MLflow, MinIO, or the
-Kubernetes API publicly. Restrict SSH to your IP and use an EC2 instance profile
-for AWS access instead of long-lived AWS access keys.
-
-#### 1. Prepare the EC2 host
-
-Launch an Ubuntu EC2 instance in the same AWS account/region you will use for
-EKS. Select enough EBS space for the source checkout and Docker image layers;
-the root training image is large. For image building, a CPU instance is usually
-adequate. Do not run Qwen training on a small CPU operator instance; use the
-KFP GPU workload described below or a suitable GPU machine.
-
-Install Git and Docker, then verify the tools. The commands below target Ubuntu
-and install Docker from the Ubuntu package repository:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git docker.io
-sudo systemctl enable --now docker
-sudo usermod -aG docker "$USER"
-newgrp docker
-git --version
-docker version
-```
-
-Install AWS CLI v2, Terraform `>=1.7.0`, and `kubectl` using the official AWS,
-HashiCorp, and Kubernetes installation instructions for the EC2 host's Ubuntu
-release and target EKS version. Confirm the tools are on `PATH`:
-
-```bash
-aws --version
-terraform version
-kubectl version --client
-```
-
-Attach an EC2 instance profile with only the permissions needed for the planned
-Terraform operations, EKS access, and S3 actions. The operator identity must
-also be granted access to the EKS cluster. Docker Hub authentication is a
-separate Docker Hub access token, not an AWS credential.
-
-#### 2. Clone the repository and prepare the shell
-
-```bash
-git clone https://github.com/UjwalNagrikar/MLOps-LLM-Lifecycle-Platform.git
-cd MLOps-LLM-Lifecycle-Platform
-git status --short
-```
-
-Run the unit tests/linter on the host if Python 3.11 is installed, or rely on
-the repository CI checks before building:
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-ruff check .
-pytest
-```
-
-If the EC2 Ubuntu image does not provide Python 3.11, install a supported
-Python 3.11 distribution before running these host-side checks. The Dockerfiles
-themselves use Python 3.11.11.
-
-#### 3. Build and push both images to Docker Hub
-
-Create two Docker Hub repositories first (for example,
-`<dockerhub-user>/mlops-qwen-lifecycle` and
-`<dockerhub-user>/mlops-qwen-gateway`). Use public repositories if the EKS
-cluster should pull images without credentials. If repositories are private,
-configure Kubernetes `imagePullSecrets` securely in the `kubeflow` and
-`ml-serving` namespaces and attach them to the pipeline/gateway service
-accounts; the manifests in this repo do not configure private-registry pulls.
-
-Use an immutable tag from the current Git commit. Authenticate with a Docker
-Hub access token by using `--password-stdin`; do not put the token in shell
-history, a Dockerfile, or a committed file.
-
-```bash
-export DOCKERHUB_USER="<your-dockerhub-username>"
-export IMAGE_TAG="$(git rev-parse --short=12 HEAD)"
-export PIPELINE_IMAGE="docker.io/${DOCKERHUB_USER}/mlops-qwen-lifecycle:${IMAGE_TAG}"
-export GATEWAY_IMAGE="docker.io/${DOCKERHUB_USER}/mlops-qwen-gateway:${IMAGE_TAG}"
-
-read -rsp "Docker Hub access token: " DOCKERHUB_TOKEN
-printf '\n'
-printf '%s' "$DOCKERHUB_TOKEN" |
-  docker login --username "$DOCKERHUB_USER" --password-stdin
-unset DOCKERHUB_TOKEN
-
-docker build --pull -f Dockerfile -t "$PIPELINE_IMAGE" .
-docker build --pull -f serving/Dockerfile -t "$GATEWAY_IMAGE" .
-docker image inspect "$PIPELINE_IMAGE" "$GATEWAY_IMAGE" >/dev/null
-docker push "$PIPELINE_IMAGE"
-docker push "$GATEWAY_IMAGE"
-docker logout
-```
-
-The root `Dockerfile` is the pipeline/rollback image and installs training,
-orchestration, and data dependencies. It does **not** install the optional
-`qlora` extra. Select `TRAINING_MODE=lora` for the supplied pipeline image;
-for QLoRA, build/push an image that explicitly installs the `qlora` extra and
-validate it with the cluster's CUDA/GPU environment. The `serving/Dockerfile`
-builds the lightweight FastAPI inference gateway image.
-
-#### 4. Provision and connect to EKS
-
-Continue with [Configure credentials and Terraform](#configure-credentials-and-terraform)
-and [Apply and connect to EKS](#apply-and-connect-to-eks) below. From the
-repository root on EC2, configure the Terraform region/instance type, review
-the plan, and apply only after approval. The default Terraform configuration
-creates a CPU node group and no GPU group; KFP training and vLLM serving need
-GPU capacity plus a compatible NVIDIA device plugin. The EC2 host's instance
-profile does not automatically grant the Kubernetes pods AWS access; use the
-IRSA roles created by Terraform for DVC and model reads.
-
-After applying Terraform and setting up kubeconfig, verify the cluster:
-
-```bash
-aws sts get-caller-identity
-kubectl config current-context
-kubectl get nodes
-```
-
-Install compatible versions of KServe/vLLM, Kubeflow Pipelines, Argo CD,
-Prometheus Operator/Grafana, ingress (if needed), and the GPU device
-plugin/operator. These are separate cluster prerequisites; this repository
-does not install or pin their Helm charts. Follow the upstream installation
-guides and verify their CRDs before proceeding.
-
-#### 5. Configure the image and model references
-
-Export the immutable image names in the EC2 shell and substitute them for the
-example image references in the Kubernetes files:
-
-```bash
-printf 'Pipeline image: %s\nGateway image: %s\n' "$PIPELINE_IMAGE" "$GATEWAY_IMAGE"
-```
-
-Set the GitOps repository URL and model URI, then replace the exact checked-in
-placeholders. Run these commands from the repository root; review the resulting
-diff before committing:
-
-```bash
-export GITOPS_REPO_URL="https://github.com/<your-org>/<your-repo>.git"
-export MODEL_URI="s3://<model-bucket>/<immutable-approved-prefix>/"
-export DVC_ROLE_ARN="$(terraform -chdir=terraform output -raw dvc_writer_role_arn)"
-export MODEL_ROLE_ARN="$(terraform -chdir=terraform output -raw model_reader_role_arn)"
-
-sed -i "s|ghcr.io/example-org/enterprise-mlops-platform:0.1.0-gateway|${GATEWAY_IMAGE}|" \
-  kubernetes/monitoring/gateway-deployment.yaml
-sed -i "s|ghcr.io/example-org/enterprise-mlops-platform:0.1.0|${PIPELINE_IMAGE}|" \
-  kubernetes/monitoring/canary-rollback.yaml
-sed -i "s|https://github.com/REPLACE_ORG/REPLACE_REPO.git|${GITOPS_REPO_URL}|" \
-  kubernetes/argocd/application.yaml
-sed -i "s|s3://REPLACE_WITH_APPROVED_MODEL_BUCKET/qwen/REPLACE_WITH_IMMUTABLE_VERSION/|${MODEL_URI}|" \
-  kubernetes/serving/kustomization.yaml
-sed -i "s|arn:aws:iam::REPLACE_WITH_ACCOUNT_ID:role/REPLACE_WITH_DVC_WRITER_ROLE|${DVC_ROLE_ARN}|" \
-  kubernetes/kubeflow/pipeline-serviceaccount.yaml
-sed -i "s|arn:aws:iam::REPLACE_WITH_ACCOUNT_ID:role/REPLACE_WITH_MODEL_READER_ROLE|${MODEL_ROLE_ARN}|" \
-  kubernetes/serving/model-reader-serviceaccount.yaml
-
-git diff -- kubernetes
-```
-
-The serving manifests also need a successfully promoted immutable model URI.
-Complete training/evaluation and promotion using the [training](#training),
-[evaluation, registry, and promotion](#evaluation-registry-and-promotion), and
-KFP instructions in this README. Do not substitute an untested directory or an
-MLflow tracking URI for the S3 `serving_storage_uri`. Use the exact
-`serving_storage_uri` recorded on the promoted MLflow model version for
-`model-storage-uri` in `kubernetes/serving/kustomization.yaml`.
-
-Before deploying, commit and push the image tags, role ARNs, model URI, and
-Argo CD repository URL to the configured Git branch. This makes the desired
-state reviewable and ensures Argo CD can fetch the same configuration:
-
-```bash
-git add kubernetes
-git commit -m "Configure EKS serving images and approved model"
-git push origin main
-```
-
-Adjust the branch if `targetRevision` in the Argo CD Application is not `main`.
-Never commit access tokens, AWS keys, `.env`, or generated Terraform state.
-
-#### 6. Deploy the KServe resources through Argo CD
-
-Argo CD must already be installed, and its `argocd` namespace/CRDs must exist.
-The checked-in Application watches `kubernetes/serving` on the configured Git
-branch and deploys to `ml-serving`; automated sync/self-heal are enabled and
-pruning is disabled. Bootstrap the Application once from the EC2 host:
-
-```bash
-kubectl apply -f kubernetes/argocd/application.yaml
-kubectl get application qwen-inference -n argocd
-```
-
-Check the Argo CD UI or CLI for sync/health state, then verify Kubernetes:
-
-```bash
-kubectl get inferenceservice qwen-instruct -n ml-serving
-kubectl get pods,services -n ml-serving
-kubectl describe inferenceservice qwen-instruct -n ml-serving
-```
-
-The Argo CD Application currently manages **only** `kubernetes/serving`
-(namespace, model-reader service account, vLLM runtime, and InferenceService).
-The gateway and monitoring files are not included in that Kustomize path. Apply
-the gateway and network policy separately after securely creating the required
-gateway token secret:
-
-```bash
-read -r -p "Path to protected gateway token file: " secret_file
-kubectl create secret generic inference-gateway-auth -n ml-serving \
-  --from-file="api-token=$secret_file"
-kubectl apply -f kubernetes/monitoring/gateway-deployment.yaml
-kubectl apply -f kubernetes/monitoring/gateway-networkpolicy.yaml
-kubectl get deployment,pods,services -n ml-serving
-```
-
-For ongoing GitOps management of the gateway/monitoring resources, add a
-separate reviewed Argo CD Application/Kustomize path; do not assume the current
-`qwen-inference` Application syncs those files. If Prometheus Operator is
-installed, review and apply the ServiceMonitor and rollback resources as
-described in [Monitoring and rollback on EKS](#monitoring-and-rollback-on-eks).
-
-#### 7. Run the KFP lifecycle with the Docker Hub pipeline image
-
-Use this when the goal is to train/evaluate in the EKS cluster, rather than
-only deploy an already-promoted model. Confirm KFP, GPU nodes/device plugin,
-IRSA, DVC S3, and a reachable MLflow service are configured first. Export the
-pipeline image and endpoints on the EC2 host; the endpoints must be reachable
-from the KFP pod, not just from EC2:
-
-```bash
-export MLOPS_PIPELINE_IMAGE="$PIPELINE_IMAGE"
-export KFP_ENDPOINT="https://<reachable-kfp-endpoint>"
-export MLFLOW_TRACKING_URI="https://<reachable-mlflow-endpoint>"
-export DVC_REMOTE_URL="s3://<terraform-dvc-bucket>/dvc"
-export EVAL_MIN_TOKEN_F1="<approved-value-between-0-and-1>"
-export TRAINING_MODE="lora"
-export GPU_COUNT=1
-
-python -m pip install -e ".[orchestration]"
-python kubeflow/pipeline.py
-python airflow/launch_kfp.py
-```
-
-Inspect the KFP run and MLflow evidence. The pipeline does not promote a model.
-After evaluation passes, promote the recorded run from an environment with
-MLflow access and narrowly scoped write access to the versioned model bucket.
-Then update the immutable `model-storage-uri` in Git and push; Argo CD syncs
-that reviewed change to KServe. Keep the prior approved URI available for
-rollback.
-
-**Operational boundary:** this sequence describes the intended operator
-workflow; it does not assert that Docker Hub publishing, EKS provisioning,
-Argo CD synchronization, model training, or serving was executed or validated
-for this repository.
 
 ### Configure credentials and Terraform
 
